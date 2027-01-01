@@ -17,9 +17,15 @@ module chat_module {
 
   ; --- data shapes ---
   type Conversation {
-    ; Identifies the conversation in every other call. Returned by
-    ; create_conversation and create_group_conversation.
+    ; Identifies the conversation in every other call, and in every event.
+    ; Returned by create_conversation and create_group_conversation. Opaque: a
+    ; conversation of an account other than the primary carries the account in
+    ; it, so two accounts in one group hold two conversations here. The
+    ; primary's are the chat core's own ids, which every member of a group sees.
     convo_id: tstr
+    ; The address of the account here that is in the conversation, as
+    ; list_accounts reports it. Everything done with convo_id is done as it.
+    account: tstr
     ; A label for this conversation, set with set_conversation_nickname. Local
     ; to this installation; no other member sees it.
     ? nickname: tstr
@@ -75,7 +81,7 @@ module chat_module {
     delivered: bool
   }
   type Status {
-    ; How many conversations this installation currently holds.
+    ; How many conversations the accounts here currently hold, together.
     convo_count: int
     ; The delivery node's state, same vocabulary as the
     ; delivery_state_changed event: "initialising", "online", "offline",
@@ -101,6 +107,24 @@ module chat_module {
     ; applies its commit, about two minutes after the add; an invite whose commit
     ; lost to another member's concurrent commit is dropped from the roster.
     pending: bool
+  }
+
+  type AccountInfo {
+    ; The account's address, as get_address reports it for the primary one.
+    address: tstr
+    ; The name the account presents itself under, empty for none and for an
+    ; account that did not start.
+    display_name: tstr
+    ; True for the one account every module has, which get_address,
+    ; set_display_name, create_conversation and create_group_conversation act
+    ; for. It cannot be removed.
+    primary: bool
+    ; True for an account made to be thrown away (see create_account).
+    temporary: bool
+    ; Why the account is not running, absent when it is. Its conversations are
+    ; not listed and no call can act for it until it starts: call init again to
+    ; try, or remove_account to give it up.
+    ? error: tstr
   }
 
   ; --- lifecycle ---
@@ -130,6 +154,11 @@ module chat_module {
   ; own delivery_preset. The delivery node outlives shutdown(), so a new
   ; delivery_preset does not reach it.
   ;
+  ; Every account create_account made starts too, unless it is temporary, and is
+  ; running when this returns. One that fails to start fails neither this call
+  ; nor the others: list_accounts says why, and calling init again tries it once
+  ; more. What is said of the account below holds for each of them.
+  ;
   ; The account is published to the contact registry at
   ; https://devnet.chat-kc.logos.co, or at LOGOS_CHAT_CONTACT_REGISTRY_URL when
   ; the module's environment sets it; init fails when that is unreachable.
@@ -158,10 +187,14 @@ module chat_module {
   ; storage. Succeeds when the module was never initialised.
   ; A later init() starts a fresh session from the persisted state, as the same
   ; account. The installation ends here: the next init's installation replaces
-  ; it, and this one's conversations read back history_only.
+  ; it, and this one's conversations read back history_only. Temporary accounts
+  ; end here for good, as remove_account ends one.
   method shutdown() -> result
   ; The file this module is writing its log to, in the instance directory the
-  ; host assigned. Empty before init, and on a host that assigned none.
+  ; host assigned. Empty before init, and on a host that assigned none. It says
+  ; nothing of a temporary account. While one exists, the chat core's own lines
+  ; about the other accounts are left out too, since they do not say whose they
+  ; are.
   method get_log_path() -> tstr
   ; Liveness. Always true, and reachable without init or any lock held, so what
   ; a caller learns is whether this module answered at all: a host that lost the
@@ -169,20 +202,20 @@ module chat_module {
   method health() -> bool
 
   ; --- identity ---
-  ; The address of this module's account, shared out-of-band so a peer can open
-  ; a conversation with it via create_conversation. It stays the same across
-  ; restarts. Empty before init.
+  ; The address of this module's primary account, shared out-of-band so a peer
+  ; can open a conversation with it via create_conversation. It stays the same
+  ; across restarts. Empty before init.
   method get_address() -> tstr
   ; The name the account at address presents itself under, from its log on the
   ; chat registry. Empty before init, while the log has not been read, and for
   ; an account that set none. Answers at once: a name not read in the last 30
   ; minutes is read in the background, and display_name_changed reports it
   ; when it differs. An account picks its own name, so show it beside
-  ; something it cannot pick, such as its address. For get_address it is the
+  ; something it cannot pick, such as its address. For an account here it is the
   ; name set_display_name last published, or the one init read, and is never
   ; read from the registry.
   method get_display_name(address: tstr) -> tstr
-  ; Publish display_name as this account's name, in its log on the chat
+  ; Publish display_name as the primary account's name, in its log on the chat
   ; registry, and raise display_name_changed for get_address. The name is
   ; public, and the log keeps every name the account has had. It is trimmed,
   ; and the call fails when nothing visible is left, when it holds a line
@@ -193,17 +226,67 @@ module chat_module {
   ; until its copy is 30 minutes old and the name is asked for again. Fails
   ; before init.
   method set_display_name(display_name: tstr) -> result
+  ; set_display_name for the account here at account, an address list_accounts
+  ; reports. Raises display_name_changed for that address. Fails for an account
+  ; that is not running here.
+  method set_display_name_as(account: tstr, display_name: tstr) -> result
+
+  ; --- accounts ---
+  ; Every account of this module, the primary one first. Empty before init.
+  method list_accounts() -> [AccountInfo]
+  ; Make another account, separate from the primary one, and start it. Returns
+  ; its address. display_name is published as set_display_name does; empty
+  ; publishes none. Raises accounts_changed. Fails, making no account, when the
+  ; contact registry is unreachable or display_name is refused, and before init.
+  ;
+  ; A temporary account is kept in memory only and ends with remove_account,
+  ; shutdown or the module's process. It is never written to this module's
+  ; storage or log, and nobody can run as it again. What others hold stays: its
+  ; messages in their conversations, its seat in their groups, and its log and
+  ; key package on the contact registry. What the host and delivery_module keep
+  ; is theirs to say: delivery_module reports the topics it subscribes on its
+  ; standard error.
+  ;
+  ; Any other account has a directory of its own in the instance directory, named
+  ; by its address, and comes back at every init.
+  ;
+  ; The accounts share no key, no storage and no connection to the contact
+  ; registry, and nothing either publishes names another. They are not hidden
+  ; from being linked all the same. They run on one delivery node, so its peers
+  ; can see that one node sends for all of them and subscribes to the topics of
+  ; all of them. They reach the contact registry from one IP address, at about
+  ; the same time when init starts them, and get_display_name looks up the
+  ; contacts of all of them over one connection. Two accounts in the same group
+  ; are two members of it, and anyone who can read the instance directory sees
+  ; which accounts are kept there.
+  method create_account(display_name: tstr, temporary: bool) -> result
+  ; End the account at address and erase its conversations and its key from this
+  ; installation, for good. No other member is told, and the account keeps its
+  ; seat in groups. Its conversations go from list_conversations without a
+  ; conversation_deleted each. Raises accounts_changed. Fails for the primary
+  ; account and an unknown address. When the account's files cannot be erased the
+  ; call fails and says so: the account has ended, and the next init finishes
+  ; erasing it, or starts it again if its files are still whole.
+  method remove_account(address: tstr) -> result
 
   ; --- conversations & messages ---
-  ; Open a 1:1 conversation with the peer at peer_address (their get_address).
+  ; Open a 1:1 conversation between the primary account and the peer at
+  ; peer_address (their get_address).
   ; Sends the cryptographic invite; the first message follows via send_message.
   ; Returns the new conversation's id.
   method create_conversation(peer_address: tstr) -> result
-  ; Create a group conversation with this installation as its only member;
-  ; grow it with add_group_members. Every member sees the returned convo_id.
+  ; create_conversation as the account here at account, an address list_accounts
+  ; reports. Fails for an account that is not running here.
+  method create_conversation_as(account: tstr, peer_address: tstr) -> result
+  ; Create a group conversation with the primary account's installation as its
+  ; only member; grow it with add_group_members. Every member sees the returned
+  ; convo_id.
   ; name and desc are the group's shared metadata, visible to every member;
   ; both may be empty for an unnamed group.
   method create_group_conversation(name: tstr, desc: tstr) -> result
+  ; create_group_conversation as the account here at account, an address
+  ; list_accounts reports. Fails for an account that is not running here.
+  method create_group_conversation_as(account: tstr, name: tstr, desc: tstr) -> result
   ; Invite every installation the accounts at peer_addresses endorse into an
   ; existing group conversation, in one commit. The add is committed at once and
   ; applied, with the welcomes sent, about two minutes later, unless another
@@ -215,8 +298,9 @@ module chat_module {
   ; fails the call and adds no one. An add naming no one, or only current
   ; members, does nothing and succeeds.
   method add_group_members(convo_id: tstr, peer_addresses: [tstr]) -> result
-  ; Every conversation this installation holds, in no particular order — sort
-  ; by last_activity_ms for a conversation list.
+  ; Every conversation the accounts here hold, in no particular order — sort
+  ; by last_activity_ms for a conversation list, and tell the accounts apart by
+  ; account.
   method list_conversations() -> [Conversation]
   ; The messages this installation holds for a conversation, oldest first. They
   ; survive a restart, which reads back a conversation's newest 500. An unknown
@@ -312,6 +396,10 @@ module chat_module {
   event delivery_state_changed(delivery_state: tstr, detail: tstr, delivery_adopted: bool)
   ; A read of the log of the account at address found a display name other
   ; than the one get_display_name reported, or set_display_name published a
-  ; new one for get_address. display_name is the new one.
+  ; new one for an account here. display_name is the new one.
   event display_name_changed(address: tstr, display_name: tstr)
+  ; An account was created or removed here, or init started the accounts made
+  ; earlier. Call list_accounts for what there is, and list_conversations, which
+  ; holds the conversations of the accounts that run.
+  event accounts_changed()
 }

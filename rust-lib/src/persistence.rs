@@ -6,7 +6,9 @@
 //! (`RustModuleContext::instance_persistence_path`): a SQLCipher database in
 //! WAL mode. It holds the module's own tables, versioned by [`MIGRATIONS`]
 //! through `PRAGMA user_version`, and the `message_store_*` tables of the
-//! `message_store` crate, which keep the messages.
+//! `message_store` crate, which keep the messages. Each account has its own: the
+//! primary's is there, and `accounts` says where the others' are. A temporary
+//! account's is in memory ([`open_in_memory`]).
 //!
 //! ## Writes
 //!
@@ -147,6 +149,17 @@ pub(crate) fn open(path: &Path, key: &str) -> Result<Connection, OpenError> {
     let mut conn = Connection::open(path)?;
     conn.pragma_update(None, "key", key)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
+    migrate(&mut conn)?;
+    MessageStore::migrate(&mut conn)?;
+    Ok(conn)
+}
+
+/// A `chat.db` for a temporary account, which no file holds: gone once the
+/// connection closes.
+pub(crate) fn open_in_memory() -> Result<Connection, OpenError> {
+    let mut conn = Connection::open_in_memory()?;
+    // Sorts and temporary tables would otherwise be free to use files.
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
     migrate(&mut conn)?;
     MessageStore::migrate(&mut conn)?;
     Ok(conn)

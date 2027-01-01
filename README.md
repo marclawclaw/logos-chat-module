@@ -80,6 +80,13 @@ The first `init` makes the module's account and keeps its key in the instance
 directory, so the address `get_address` reports and the name `set_display_name`
 gives it outlive a restart. The key is obfuscated there, not encrypted.
 
+`create_account` adds further accounts, which run beside that one over the same
+delivery node. One that is kept lives in `accounts/<address>` in the instance
+directory and starts with every `init`. A temporary one is held in memory and
+gone after `remove_account` or `shutdown`. What keeps them apart, and what still
+links them, is on
+[`create_account`](https://logos-co.github.io/logos-chat-module/latest/pages/api_reference.html#create_account).
+
 A generated client passes the record itself. From the CLI, prefix the record's
 JSON with `json:` so `logoscore call` sends it as an object:
 
