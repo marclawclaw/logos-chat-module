@@ -53,6 +53,7 @@ mod names;
 mod panic_hook;
 mod persistence;
 mod privacy;
+mod reaction;
 mod reports;
 mod routes;
 mod status;
@@ -308,6 +309,29 @@ impl ChatModule for ChatModuleImpl {
 
     fn send_message(&mut self, convo_id: String, content: String) -> Result<Value, String> {
         actions::send_message(&convo_id.into(), &content)
+            .map(|()| Value::Null)
+            .map_err(|e| e.to_string())
+    }
+
+    fn send_reply(
+        &mut self,
+        convo_id: String,
+        content: String,
+        in_reply_to: String,
+    ) -> Result<Value, String> {
+        actions::send_reply(&convo_id.into(), &content, &in_reply_to)
+            .map(Value::String)
+            .map_err(|e| e.to_string())
+    }
+
+    fn set_reaction(
+        &mut self,
+        convo_id: String,
+        message_id: String,
+        emoji: String,
+        on: bool,
+    ) -> Result<Value, String> {
+        actions::set_reaction(&convo_id.into(), &message_id, &emoji, on)
             .map(|()| Value::Null)
             .map_err(|e| e.to_string())
     }

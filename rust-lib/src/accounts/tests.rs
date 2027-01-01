@@ -19,7 +19,8 @@ use tracing_subscriber::layer::SubscriberExt;
 use super::*;
 use crate::actions::{
     create_conversation, delete_conversation, get_messages, get_typed_messages, list_conversations,
-    resend_message, send_message, send_typed_message, set_conversation_nickname, set_display_name,
+    resend_message, send_message, send_reply, send_typed_message, set_conversation_nickname,
+    set_display_name, set_reaction,
 };
 use crate::anonymity::{self, Anonymity};
 use crate::delivery::{delivery_info, Answer};
@@ -1362,4 +1363,71 @@ fn a_failed_message_sent_again_arrives_once() {
         assert_eq!(heard.iter().filter(|text| *text == "again").count(), 1);
         assert!(resend_message(&handle(), "unknown").is_err());
     }
+}
+
+/// The emoji on the message `text`, each with whether it is this account's.
+fn reactions(convo: &str, text: &str) -> Vec<(String, bool)> {
+    let message = messages(convo).into_iter().find(|m| m.content == text);
+    let reactions = message.unwrap().reactions.into_iter();
+    reactions.map(|r| (r.emoji, r.from_self)).collect()
+}
+
+#[test]
+fn replies_and_reactions_go_both_ways_and_outlive_a_restart() {
+    const HEART: &str = "\u{2764}\u{FE0F}";
+    const SMILE: &str = "\u{1F642}";
+    let instance = Instance::new();
+    let (saros, rayas) = {
+        let running = instance.start();
+        let saro = actions::get_address();
+        let raya = create(&running.wiring, "", false).unwrap();
+        let (saros, rayas) = talk(&saro, &raya);
+        for (from, to, answered) in [(&saros, &rayas, "hi there"), (&rayas, &saros, "ahoy")] {
+            let target = id_of(from, answered);
+            let text = format!("re: {answered}");
+            let id = send_reply(&from.clone().into(), &text, &target).unwrap();
+            let reply = wait_for("the reply", || {
+                messages(to).into_iter().find(|m| m.content == text)
+            });
+            assert_eq!(reply.message_id, Some(id));
+            assert_eq!(reply.in_reply_to, Some(target));
+        }
+
+        let target = id_of(&saros, "ahoy");
+        let react = |handle: &str, emoji: &str, on: bool| {
+            set_reaction(&handle.to_owned().into(), &target, emoji, on).unwrap();
+        };
+        react(&rayas, HEART, true);
+        react(&saros, SMILE, true);
+        react(&saros, HEART, true);
+        react(&saros, HEART, false);
+        // Nothing to take back.
+        react(&saros, "+1", false);
+        for (handle, expected) in [
+            (
+                &saros,
+                [(HEART.to_owned(), false), (SMILE.to_owned(), true)],
+            ),
+            (
+                &rayas,
+                [(HEART.to_owned(), true), (SMILE.to_owned(), false)],
+            ),
+        ] {
+            wait_for("the reactions", || {
+                (reactions(handle, "ahoy") == expected).then_some(())
+            });
+            assert!(raised("reactions_changed", handle));
+            assert!(get_typed_messages(&handle.clone().into(), 0).is_empty());
+            assert_eq!(messages(handle).len(), 4, "a reaction is no message");
+        }
+        assert!(set_reaction(&saros.clone().into(), "unknown", HEART, true).is_err());
+        assert!(set_reaction(&saros.clone().into(), &target, "", true).is_err());
+        (saros, rayas)
+    };
+
+    let _running = instance.start();
+
+    assert_eq!(reactions(&saros, "ahoy").len(), 2);
+    let reply = messages(&rayas).pop().unwrap();
+    assert_eq!(reply.in_reply_to, Some(id_of(&rayas, "ahoy")));
 }

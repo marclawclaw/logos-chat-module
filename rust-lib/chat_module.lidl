@@ -95,10 +95,23 @@ module phi_chat_module {
     ; direct conversation once status is "delivered". Empty for a group, where
     ; the chat core doesn't say who it was.
     delivered_to: [tstr]
+    ; The message_id of the message this one answers, when its sender gave one
+    ; (see send_reply). Nothing has checked that such a message exists.
+    ? in_reply_to: tstr
+    ; The reactions on the message that are set, the oldest first.
+    reactions: [Reaction]
+  }
+  type Reaction {
+    emoji: tstr
+    ; The account that reacted. It has each emoji on a message once.
+    address: tstr
+    ; True for a reaction of the account here that is in the conversation.
+    from_self: bool
   }
   type TypedContent {
-    ; The media type of the payload, such as "image/webp". Not "text/plain":
-    ; text goes through send_message.
+    ; The media type of the payload, such as "image/webp". Not "text/plain",
+    ; which goes through send_message, nor "text/x-reaction", which goes through
+    ; set_reaction.
     content_type: tstr
     ; The payload, in standard base64. With the other fields it may take up
     ; 100,000 bytes, or 16 KiB with anonymity "required". At "preferred",
@@ -129,6 +142,7 @@ module phi_chat_module {
     delivered: bool
     status: tstr
     delivered_to: [tstr]
+    reactions: [Reaction]
   }
   type Status {
     ; How many conversations the accounts here currently hold, together.
@@ -451,6 +465,27 @@ module phi_chat_module {
   ; network only; create_conversation and add_group_members fail for the latter
   ; too.
   method send_message(convo_id: tstr, content: tstr) -> result
+  ; send_message, for a text that answers the message in_reply_to, a message_id of
+  ; the same conversation. Returns the new message's id. The answered message is
+  ; named in the chat core's own envelope for message types, which Logos'
+  ; released chat_module doesn't know: it shows its user the text inside a line of
+  ; garbled characters. Text that answers nothing goes without an envelope, and
+  ; every chat app shows it as it is. Fails as send_message does, and for content
+  ; over 100,000 bytes or an empty in_reply_to.
+  method send_reply(convo_id: tstr, content: tstr, in_reply_to: tstr) -> result
+  ; React to the message message_id with emoji, or with on false take that
+  ; reaction back. Fails for a message that neither get_messages nor
+  ; get_typed_messages lists, for an emoji that is empty, longer than 64 bytes or
+  ; holds a space, and as send_message does. Does nothing and succeeds when the
+  ; reaction is as asked already.
+  ;
+  ; Each call sends a message of the content type "text/x-reaction", which is this
+  ; module's own: nobody else reads it. Logos' released chat_module shows its user
+  ; a line of garbled text for it, and an app that knows the envelope alone shows
+  ; "Reacted with" and the emoji. get_typed_messages leaves it out. Whether it
+  ; arrived is not reported; one that delivery gave up on is only in the log, and
+  ; shows here all the same.
+  method set_reaction(convo_id: tstr, message_id: tstr, emoji: tstr, on: bool) -> result
   ; Send a message of this installation again, one whose status is "failed" or
   ; "sent". The same bytes go out under the same id, so nobody sees it twice,
   ; whether or not it arrived the first time. The status is "sending" again, and
@@ -501,6 +536,10 @@ module phi_chat_module {
   ; Another member received a message this installation sent, so get_messages or
   ; get_typed_messages now reports it delivered. Raised once per message.
   event message_delivered(convo_id: tstr, message_id: tstr)
+  ; Somebody, perhaps the account here, reacted to the message message_id or took a
+  ; reaction back. get_messages or get_typed_messages has its reactions, once it
+  ; lists the message: a reaction can arrive before it.
+  event reactions_changed(convo_id: tstr, message_id: tstr)
   ; Delivery gave up on a message this installation sent, before it reached the
   ; network as far as delivery can tell. Through the mix network delivery waits
   ; for an answer, so a message whose answer alone is lost is reported here and

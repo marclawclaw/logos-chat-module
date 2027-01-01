@@ -38,10 +38,11 @@ use crate::accounts::{
 };
 use crate::anonymity::{self, Anonymity};
 use crate::catch_up::Feed;
-use crate::content::{self, Body, Typed};
+use crate::content::{self, Body, Text, Typed};
 use crate::delivery::{delivery_outcome, DeliveryModuleNode};
 use crate::display_name::DisplayNameError;
 use crate::mix_parts;
+use crate::reaction::{self, Reaction};
 use crate::reports::inviting;
 use crate::status;
 use crate::{Conversation, GroupMember, Message, Status, TypedContent, TypedMessage};
@@ -86,7 +87,7 @@ use crate::module::{
 };
 use crate::names::Names;
 use crate::persistence::{
-    self, display_message, AppState, ChatSession, ConversationKind, SendStates,
+    self, display_message, AppState, ChatSession, ConversationKind, MessageStates,
 };
 use crate::privacy::Scope;
 
@@ -119,6 +120,8 @@ pub(crate) enum CoreError {
     Account(#[from] AccountError),
     #[error("{0}")]
     NotSent(String),
+    #[error("no such message in the conversation")]
+    NoMessage,
     #[error("the message cannot be sent again: {0}")]
     CannotResend(String),
 }
@@ -1267,7 +1270,7 @@ pub(crate) fn get_messages(convo: &ConvoHandle) -> Vec<Message> {
     };
     let convo_id = &convo.convo_id;
     account.with_display(|d| {
-        let states = send_states(d, convo_id);
+        let states = message_states(d, convo_id);
         d.state
             .chats
             .get(convo_id)
@@ -1283,25 +1286,27 @@ pub(crate) fn get_messages(convo: &ConvoHandle) -> Vec<Message> {
                 delivered: m.delivered,
                 status: status_of(&states, m.from_self, m.message_id.as_deref(), m.delivered),
                 delivered_to: states.delivered_to(m.message_id.as_deref()),
+                in_reply_to: m.in_reply_to.clone(),
+                reactions: reactions_of(&account, &states, m.message_id.as_deref()),
             })
             .collect()
     })
 }
 
-/// What is known of the messages sent to `convo_id`. A failed read is logged.
-fn send_states(d: &Display, convo_id: &str) -> SendStates {
+/// What is known of the messages of `convo_id`. A failed read is logged.
+fn message_states(d: &Display, convo_id: &str) -> MessageStates {
     let read = d
         .chat_db
         .as_ref()
-        .map(|db| persistence::send_states(db, convo_id));
-    read.unwrap_or_else(|| Ok(SendStates::default()))
+        .map(|db| persistence::message_states(db, convo_id));
+    read.unwrap_or_else(|| Ok(MessageStates::default()))
         .inspect_err(|e| tracing::error!("reading what became of messages failed: {e}"))
         .unwrap_or_default()
 }
 
 /// A message's `status`, empty for a received one.
 fn status_of(
-    states: &SendStates,
+    states: &MessageStates,
     from_self: bool,
     message_id: Option<&str>,
     delivered: bool,
@@ -1310,6 +1315,24 @@ fn status_of(
         true => states.status(message_id, delivered).to_owned(),
         false => String::new(),
     }
+}
+
+/// The reactions on a message.
+fn reactions_of(
+    account: &ChatAccount,
+    states: &MessageStates,
+    message_id: Option<&str>,
+) -> Vec<crate::Reaction> {
+    let own = account.address.to_string();
+    states
+        .reactions(message_id)
+        .iter()
+        .map(|(emoji, address)| crate::Reaction {
+            emoji: emoji.clone(),
+            address: address.clone(),
+            from_self: *address == own,
+        })
+        .collect()
 }
 
 /// Encrypt and publish `body`. Returns the message's id. The caller holds
@@ -1349,7 +1372,7 @@ fn check_resendable(d: &Display, convo_id: &str, message_id: &str) -> Result<(),
         _ => return refuse("several messages with the same text share this id"),
     }
     let chat_db = d.chat_db.as_ref().ok_or(CoreError::NotInit)?;
-    let states = persistence::send_states(chat_db, convo_id)?;
+    let states = persistence::message_states(chat_db, convo_id)?;
     if states.status(Some(message_id), false) == "sending" {
         return refuse("it is still being sent");
     }
@@ -1370,16 +1393,32 @@ fn sent_under(d: &Display, convo_id: &str, message_id: &str) -> Result<usize, Co
 }
 
 pub(crate) fn send_message(convo: &ConvoHandle, content: &str) -> Result<(), CoreError> {
+    send_text(convo, content, content.as_bytes()).map(drop)
+}
+
+/// Send a text that answers the message `in_reply_to`. Returns its id.
+pub(crate) fn send_reply(
+    convo: &ConvoHandle,
+    content: &str,
+    in_reply_to: &str,
+) -> Result<String, CoreError> {
+    let body = content::encode_reply(content, in_reply_to).map_err(CoreError::BadContent)?;
+    send_text(convo, content, &body)
+}
+
+/// Send the text `content`, which goes out as `body`, and record it. Returns its
+/// id.
+fn send_text(convo: &ConvoHandle, content: &str, body: &[u8]) -> Result<String, CoreError> {
     let (account, convo_id) = (accounts::find(convo.account.as_ref())?, &convo.convo_id);
     // The convo must exist before we encrypt+send. A concurrent delete between
     // this check and the record below is a benign race (the message goes out but
     // isn't kept for a convo the user just removed).
     check_live(&account, convo_id)?;
     check_can_send()?;
-    check_size(content.len(), anonymity::mix_only())?;
+    check_size(body.len(), anonymity::mix_only())?;
 
     let _sending = account.lock_sends();
-    let message_id = send(&account, convo_id, content.as_bytes())?;
+    let message_id = send(&account, convo_id, body)?;
 
     // Size, never the text: this file is handed to whoever is diagnosing a run,
     // and the one thing a chat log must not leak is what was said.
@@ -1391,13 +1430,81 @@ pub(crate) fn send_message(convo: &ConvoHandle, content: &str) -> Result<(), Cor
     // the next restart would lose.
     let message = message_store::Message {
         message_id: Some(message_id.clone()),
-        ..chat_message(convo_id, Direction::Sent, ts, content.as_bytes())
+        ..chat_message(convo_id, Direction::Sent, ts, body)
     };
     account.with_display_mut(|d| {
         mark_sending(d, convo_id, &message_id)?;
         record_message(d, message, false)
     })?;
     crate::emit_message_sent(&account.handle(convo_id), content, ts as i64, &message_id);
+    Ok(message_id)
+}
+
+/// Set or take back the account's reaction `emoji` on the message `message_id`.
+pub(crate) fn set_reaction(
+    convo: &ConvoHandle,
+    message_id: &str,
+    emoji: &str,
+    on: bool,
+) -> Result<(), CoreError> {
+    let (account, convo_id) = (accounts::find(convo.account.as_ref())?, &convo.convo_id);
+    reaction::validate(emoji).map_err(CoreError::BadContent)?;
+    check_live(&account, convo_id)?;
+    let own = account.address.to_string();
+    let _sending = account.lock_sends();
+    let is_on = account.with_display(|d| {
+        if !is_listed(d, convo_id, message_id)? {
+            return Err(CoreError::NoMessage);
+        }
+        let states = message_states(d, convo_id);
+        let reactions = states.reactions(Some(message_id));
+        Ok(reactions.iter().any(|(e, who)| e == emoji && *who == own))
+    })?;
+    if is_on == on {
+        return Ok(());
+    }
+    check_can_send()?;
+    let reaction = Reaction {
+        message_id: message_id.to_owned(),
+        payload: reaction::Payload {
+            emoji: emoji.to_owned(),
+            on,
+            at: now_ms(),
+        },
+    };
+    let body = reaction.encode().map_err(CoreError::BadContent)?;
+    send(&account, convo_id, &body)?;
+    tracing::info!("sent a reaction to {convo_id}");
+    account.with_display(|d| record_reaction(&account, d, convo_id, &own, &reaction))?;
+    Ok(())
+}
+
+/// Whether the conversation's messages, typed ones included, have `message_id`.
+fn is_listed(d: &Display, convo_id: &str, message_id: &str) -> Result<bool, CoreError> {
+    let session = d.state.chats.get(convo_id).ok_or(CoreError::NotFound)?;
+    let mut ids = session
+        .messages
+        .iter()
+        .filter_map(|m| m.message_id.as_deref());
+    if ids.any(|id| id == message_id) {
+        return Ok(true);
+    }
+    let chat_db = d.chat_db.as_ref().ok_or(CoreError::NotInit)?;
+    Ok(persistence::has_typed(chat_db, convo_id, message_id)?)
+}
+
+/// Records the reaction of the account at `address`, and reports a change.
+fn record_reaction(
+    account: &ChatAccount,
+    d: &Display,
+    convo_id: &str,
+    address: &str,
+    reaction: &Reaction,
+) -> Result<(), CoreError> {
+    let chat_db = d.chat_db.as_ref().ok_or(CoreError::NotInit)?;
+    if persistence::record_reaction(chat_db, convo_id, address, reaction)? {
+        crate::emit_reactions_changed(&account.handle(convo_id), &reaction.message_id);
+    }
     Ok(())
 }
 
@@ -1408,6 +1515,9 @@ pub(crate) fn send_typed_message(
     content: TypedContent,
 ) -> Result<String, CoreError> {
     let (account, convo_id) = (accounts::find(convo.account.as_ref())?, &convo.convo_id);
+    if content.content_type == reaction::CONTENT_TYPE {
+        return Err(CoreError::BadContent("react with set_reaction".into()));
+    }
     let payload = STANDARD
         .decode(&content.payload_base64)
         .map_err(|e| CoreError::BadContent(format!("the payload is not base64: {e}")))?;
@@ -1456,7 +1566,7 @@ fn typed_messages(account: &ChatAccount, convo_id: &str, after_seq: i64) -> Vec<
             Some(chat_db) => persistence::typed_messages(chat_db, convo_id, after_seq, TYPED_PAGE),
             None => Ok(Vec::new()),
         };
-        (page, send_states(d, convo_id))
+        (page, message_states(d, convo_id))
     });
     let mut bytes = 0;
     page.inspect_err(|e| tracing::error!("reading typed messages failed: {e}"))
@@ -1478,6 +1588,7 @@ fn typed_messages(account: &ChatAccount, convo_id: &str, after_seq: i64) -> Vec<
                 from_self,
                 status: status_of(&states, from_self, message_id, stored.delivered),
                 delivered_to: states.delivered_to(message_id),
+                reactions: reactions_of(account, &states, message_id),
                 content_type: typed.content_type,
                 payload_base64: STANDARD.encode(typed.payload),
                 fallback: typed.fallback,
@@ -1721,15 +1832,28 @@ pub(crate) fn record_message_received(
         let handle = account.handle(convo_id);
         // Event consumer has no caller to return to; log a failed write.
         match content::read(content) {
-            Body::Text(text) => {
+            Body::Text(Text { text, .. }) => {
                 if let Err(e) = record_message(d, message, chat_changed) {
                     tracing::error!("recording an inbound message failed: {e}");
                 }
                 crate::emit_message_received(&handle, &text, ts as i64, sender);
             }
-            Body::Typed(_) => match record_typed(d, &message, chat_changed) {
-                Ok(seq) => crate::emit_typed_message_received(&handle, seq),
-                Err(e) => tracing::error!("recording an inbound typed message failed: {e}"),
+            Body::Typed(typed) => match Reaction::read(&typed) {
+                Some(reaction) => {
+                    let recorded = match chat_changed {
+                        true => persist_chat(d, convo_id),
+                        false => Ok(()),
+                    };
+                    let recorded = recorded
+                        .and_then(|()| record_reaction(account, d, convo_id, sender, &reaction));
+                    if let Err(e) = recorded {
+                        tracing::error!("recording an inbound reaction failed: {e}");
+                    }
+                }
+                None => match record_typed(d, &message, chat_changed) {
+                    Ok(seq) => crate::emit_typed_message_received(&handle, seq),
+                    Err(e) => tracing::error!("recording an inbound typed message failed: {e}"),
+                },
             },
         }
         if peer_learned {

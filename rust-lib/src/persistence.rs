@@ -30,7 +30,8 @@ use message_store::{Direction, Message, MessageStore, StoredMessage};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
-use crate::content;
+use crate::content::{self, Text};
+use crate::reaction::Reaction;
 
 /// The module's own tables. A change to them is a new migration appended here.
 /// A database's `user_version` is how many of them it has run.
@@ -42,6 +43,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/005_typed_messages.sql"),
     include_str!("migrations/006_listened.sql"),
     include_str!("migrations/007_delivery_status.sql"),
+    include_str!("migrations/008_reactions.sql"),
 ];
 
 /// Why `chat.db` did not open.
@@ -72,6 +74,8 @@ pub(crate) struct DisplayMessage {
     pub message_id: Option<String>,
     /// Another member received this sent message.
     pub delivered: bool,
+    /// The id of the message this one answers.
+    pub in_reply_to: Option<String>,
 }
 
 /// Whether a conversation is pairwise or a group; drives the members-panel
@@ -340,6 +344,7 @@ pub(crate) fn delete_chat(conn: &mut Connection, chat_id: &str) -> rusqlite::Res
     // A chat is one conversation under the same id (`actions::chat_message`).
     tx.execute("DELETE FROM unsent WHERE convo_id = ?1", [chat_id])?;
     tx.execute("DELETE FROM deliveries WHERE convo_id = ?1", [chat_id])?;
+    tx.execute("DELETE FROM reactions WHERE convo_id = ?1", [chat_id])?;
     tx.execute("DELETE FROM chats WHERE chat_id = ?1", [chat_id])?;
     tx.execute(
         "INSERT OR IGNORE INTO deleted_chats (chat_id) VALUES (?1)",
@@ -390,15 +395,17 @@ pub(crate) fn save_listened_until(conn: &Connection, until_ms: u64) -> rusqlite:
     Ok(())
 }
 
-/// What is known of the messages this installation sent to a conversation.
+/// What is known of the messages of a conversation beside what they say.
 #[derive(Debug, Default)]
-pub(crate) struct SendStates {
+pub(crate) struct MessageStates {
     /// Whether each message that the network has not taken failed.
     unsent: HashMap<String, bool>,
     delivered_to: HashMap<String, Vec<String>>,
+    /// The emoji on each message with the account that set it, oldest first.
+    reactions: HashMap<String, Vec<(String, String)>>,
 }
 
-impl SendStates {
+impl MessageStates {
     /// A sent message's `status`, as the contract words it.
     pub(crate) fn status(&self, message_id: Option<&str>, delivered: bool) -> &'static str {
         match message_id.and_then(|id| self.unsent.get(id)) {
@@ -409,13 +416,18 @@ impl SendStates {
         }
     }
 
+    pub(crate) fn reactions(&self, message_id: Option<&str>) -> &[(String, String)] {
+        let known = message_id.and_then(|id| self.reactions.get(id));
+        known.map_or(&[], Vec::as_slice)
+    }
+
     pub(crate) fn delivered_to(&self, message_id: Option<&str>) -> Vec<String> {
         let known = message_id.and_then(|id| self.delivered_to.get(id));
         known.cloned().unwrap_or_default()
     }
 }
 
-pub(crate) fn send_states(conn: &Connection, convo_id: &str) -> rusqlite::Result<SendStates> {
+pub(crate) fn message_states(conn: &Connection, convo_id: &str) -> rusqlite::Result<MessageStates> {
     let unsent = conn
         .prepare("SELECT message_id, failed FROM unsent WHERE convo_id = ?1")?
         .query_map([convo_id], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -427,10 +439,61 @@ pub(crate) fn send_states(conn: &Connection, convo_id: &str) -> rusqlite::Result
         let (message_id, address) = row?;
         delivered_to.entry(message_id).or_default().push(address);
     }
-    Ok(SendStates {
+    let mut reactions: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT message_id, emoji, address FROM reactions
+         WHERE convo_id = ?1 AND is_on = 1 ORDER BY at_ms, address, emoji",
+    )?;
+    for row in stmt.query_map([convo_id], |row| {
+        Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
+    })? {
+        let (message_id, reaction) = row?;
+        reactions.entry(message_id).or_default().push(reaction);
+    }
+    Ok(MessageStates {
         unsent,
         delivered_to,
+        reactions,
     })
+}
+
+/// Record a reaction of the account at `address`, unless a later one of it on the
+/// same message with the same emoji is known. Returns whether what shows changed.
+pub(crate) fn record_reaction(
+    conn: &Connection,
+    convo_id: &str,
+    address: &str,
+    reaction: &Reaction,
+) -> rusqlite::Result<bool> {
+    let Reaction {
+        message_id,
+        payload,
+    } = reaction;
+    let was_on = conn
+        .query_row(
+            "SELECT is_on FROM reactions
+             WHERE convo_id = ?1 AND message_id = ?2 AND address = ?3 AND emoji = ?4",
+            [convo_id, message_id, address, &payload.emoji],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    let recorded = conn.execute(
+        "INSERT INTO reactions (convo_id, message_id, address, emoji, is_on, at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (convo_id, message_id, address, emoji) DO UPDATE SET
+             is_on = excluded.is_on, at_ms = excluded.at_ms
+         WHERE excluded.at_ms > at_ms",
+        params![
+            convo_id,
+            message_id,
+            address,
+            payload.emoji,
+            payload.on,
+            i64::try_from(payload.at).unwrap_or(i64::MAX),
+        ],
+    )?;
+    Ok(recorded > 0 && was_on != payload.on)
 }
 
 /// Note that the message `message_id` is on its way to the network.
@@ -510,6 +573,19 @@ pub(crate) fn mark_delivered(
     Ok(was_new)
 }
 
+/// Whether a typed message of `convo_id` has the id `message_id`.
+pub(crate) fn has_typed(
+    conn: &Connection,
+    convo_id: &str,
+    message_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM typed_messages WHERE convo_id = ?1 AND message_id = ?2)",
+        [convo_id, message_id],
+        |row| row.get(0),
+    )
+}
+
 /// How many typed messages of `convo_id` that this installation sent have the
 /// id `message_id`.
 pub(crate) fn sent_typed(
@@ -527,9 +603,11 @@ pub(crate) fn sent_typed(
 
 /// A stored message as `get_messages` shows it, its sender named by account.
 pub(crate) fn display_message(message: Message, delivered: bool) -> DisplayMessage {
+    let Text { text, in_reply_to } = content::read_text(&message.content);
     DisplayMessage {
         from_self: message.direction == Direction::Sent,
-        content: content::text(&message.content),
+        content: text,
+        in_reply_to,
         timestamp_ms: message.timestamp_ms as u64,
         sender: message.sender_account,
         message_id: message.message_id,
@@ -767,7 +845,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("chat.db");
         let status = |conn: &Connection, id: &str| {
-            let states = send_states(conn, "convo-1").unwrap();
+            let states = message_states(conn, "convo-1").unwrap();
             states.status(Some(id), false)
         };
         {
@@ -788,5 +866,37 @@ mod tests {
         // Its failure is no news, and the network may still turn out to have it.
         assert!(!mark_failed(&conn, "convo-1", "cut off").unwrap());
         assert!(mark_sent(&conn, "convo-1", "cut off").unwrap());
+    }
+
+    #[test]
+    fn the_last_word_on_a_reaction_counts_in_any_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open(&dir.path().join("chat.db"), KEY).unwrap();
+        let react = |address: &str, emoji: &str, on: bool, at: u64| {
+            let reaction = Reaction {
+                message_id: "m1".into(),
+                payload: crate::reaction::Payload {
+                    emoji: emoji.into(),
+                    on,
+                    at,
+                },
+            };
+            record_reaction(&conn, "convo-1", address, &reaction).unwrap()
+        };
+        let shown = || {
+            let states = message_states(&conn, "convo-1").unwrap();
+            let reactions = states.reactions(Some("m1")).to_vec();
+            reactions.into_iter().map(|(emoji, who)| who + &emoji)
+        };
+
+        assert!(react("raya", "+1", true, 10));
+        assert!(!react("raya", "+1", true, 11), "it is set already");
+        assert!(react("pax", "+1", true, 5));
+        assert!(react("raya", "-1", true, 12));
+        assert_eq!(shown().collect::<Vec<_>>(), ["pax+1", "raya+1", "raya-1"]);
+
+        assert!(react("raya", "+1", false, 20));
+        assert!(!react("raya", "+1", true, 15), "sent before the last one");
+        assert_eq!(shown().collect::<Vec<_>>(), ["pax+1", "raya-1"]);
     }
 }
