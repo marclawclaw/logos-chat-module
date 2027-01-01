@@ -2071,6 +2071,8 @@ mod tests {
 
     use account_log::{AccountAddr, SignedAccountLog};
 
+    use std::path::PathBuf;
+
     use super::*;
 
     const KEY: &str = "rust-chat-test";
