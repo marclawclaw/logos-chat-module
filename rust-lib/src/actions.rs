@@ -22,6 +22,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use components::{CachedAuth, HttpAuthClient};
 use crossbeam_channel::{Receiver, Sender};
+use libchat::ChatError;
 use logos_account::{
     Account, AccountError, AccountProvider, AccountPublisher, AccountResolver, ChatRead, ChatWrite,
     Ed25519VerifyingKey, ProfileRead, ProfileWrite,
@@ -41,6 +42,7 @@ use crate::catch_up::Feed;
 use crate::content::{self, Body, Text, Typed};
 use crate::delivery::{delivery_outcome, DeliveryModuleNode};
 use crate::display_name::DisplayNameError;
+use crate::group::{self, Details, Membership};
 use crate::mix_parts;
 use crate::reaction::{self, Reaction};
 use crate::reports::inviting;
@@ -107,7 +109,7 @@ pub(crate) enum CoreError {
     #[error("{0}")]
     Internal(String),
     #[error(transparent)]
-    Client(#[from] ClientError),
+    Client(ClientError),
     #[error("conversation is from a previous session and kept for its history only")]
     HistoryOnly,
     #[error("chat.db: {0}")]
@@ -124,6 +126,44 @@ pub(crate) enum CoreError {
     NoMessage,
     #[error("the message cannot be sent again: {0}")]
     CannotResend(String),
+    #[error("this is not a group")]
+    NotAGroup,
+    #[error("you can't remove yourself from a group; leave it instead")]
+    RemovesSelf,
+    #[error("you left this group")]
+    Left,
+    #[error("you were removed from this group")]
+    Removed,
+    #[error("you are no longer in this group")]
+    Out,
+    #[error("this group needs to be repaired first")]
+    NeedsRepair,
+    #[error("another change to this group is under way; try again in about two minutes")]
+    Busy,
+    #[error("{0}")]
+    BadArgument(String),
+}
+
+/// What openmls and libchat say, in text only, while a commit of ours waits to be
+/// final.
+const COMMIT_WAITS: [&str; 2] = ["a pending commit exists", "a commit is pending"];
+
+impl From<ClientError> for CoreError {
+    fn from(e: ClientError) -> Self {
+        match e {
+            ClientError::Chat(ChatError::NotAllowedInState { state, .. }) => match state {
+                "Closed" => CoreError::Out,
+                _ => CoreError::NeedsRepair,
+            },
+            ClientError::Chat(ChatError::Generic(e))
+                if COMMIT_WAITS.iter().any(|w| e.contains(w)) =>
+            {
+                CoreError::Busy
+            }
+            ClientError::Chat(ChatError::Generic(e)) => CoreError::Internal(e),
+            e => CoreError::Client(e),
+        }
+    }
 }
 
 /// Failure modes for [`initialize`].
@@ -295,6 +335,7 @@ pub(crate) fn open_account(
 /// history-only: it is from before libchat's state was kept, or its state does
 /// not load.
 fn read_back(chat_db: &rusqlite::Connection, client: &Client) -> Result<AppState, InitError> {
+    let unwritten = |e| InitError::Internal(format!("write chat.db failed: {e}"));
     let mut state = persistence::load_state(chat_db)
         .map_err(|e| InitError::Internal(format!("read chat.db failed: {e}")))?;
     for session in state.chats.values_mut() {
@@ -314,21 +355,33 @@ fn read_back(chat_db: &rusqlite::Connection, client: &Client) -> Result<AppState
                 continue;
             }
         };
+        let details = Details::read(client, &convo_id);
         if let Some(session) = state.chats.get_mut(&convo_id) {
             session.history_only = false;
             session.protocol = Some(protocol);
+            if session.kind == ConversationKind::Group && details.apply(session) {
+                persistence::save_chat(chat_db, session).map_err(unwritten)?;
+            }
             continue;
         }
-        let session = missing_session(client, &convo_id, protocol);
-        persistence::save_chat(chat_db, &session)
-            .map_err(|e| InitError::Internal(format!("write chat.db failed: {e}")))?;
+        // Deleted after the account was out of it (`delete_conversation`).
+        if details.is_out() {
+            continue;
+        }
+        let session = missing_session(client, &convo_id, protocol, details);
+        persistence::save_chat(chat_db, &session).map_err(unwritten)?;
         state.chats.insert(convo_id, session);
     }
     Ok(state)
 }
 
 /// The session of a conversation that `client` holds and `chat.db` lacks.
-fn missing_session(client: &Client, convo_id: &str, protocol: String) -> ChatSession {
+fn missing_session(
+    client: &Client,
+    convo_id: &str,
+    protocol: String,
+    details: Details,
+) -> ChatSession {
     let meta = client.group_metadata(convo_id).ok();
     let meta = meta.filter(|_| protocol.starts_with("Group"));
     let members = client.members(convo_id).unwrap_or_default();
@@ -340,22 +393,19 @@ fn missing_session(client: &Client, convo_id: &str, protocol: String) -> ChatSes
         .collect();
     // To the one it invites, a DirectV2 conversation is a group under this name.
     let is_direct = meta.as_ref().is_none_or(|m| m.name == DIRECT_GROUP_NAME) && others.len() == 1;
-    let meta = meta.filter(|_| !is_direct);
-    ChatSession {
-        chat_id: convo_id.to_owned(),
-        nickname: None,
-        kind: match is_direct {
-            true => ConversationKind::Direct,
-            false => ConversationKind::Group,
-        },
-        name: meta.as_ref().and_then(|m| non_empty(&m.name)),
-        description: meta.as_ref().and_then(|m| non_empty(&m.desc)),
-        protocol: Some(protocol),
-        peer: others.into_iter().next().filter(|_| is_direct),
-        messages: Vec::new(),
-        older_messages: 0,
-        history_only: false,
+    if is_direct {
+        return ChatSession {
+            protocol: Some(protocol),
+            peer: others.into_iter().next(),
+            ..ChatSession::new(convo_id, ConversationKind::Direct)
+        };
     }
+    let mut group = ChatSession {
+        protocol: Some(protocol),
+        ..ChatSession::new(convo_id, ConversationKind::Group)
+    };
+    details.apply(&mut group);
+    group
 }
 
 /// Listen to delivery_module and start the bridge on what it reports.
@@ -811,7 +861,7 @@ pub(crate) fn shutdown(mut ms: ModuleState) {
 /// Write a chat's row to `chat.db`, so a failed write surfaces to the caller
 /// instead of being reported as success and then vanishing on the next
 /// restart.
-fn persist_chat(d: &Display, chat_id: &str) -> Result<(), CoreError> {
+pub(crate) fn persist_chat(d: &Display, chat_id: &str) -> Result<(), CoreError> {
     let chat_db = d.chat_db.as_ref().ok_or(CoreError::NotInit)?;
     let session = d.state.chats.get(chat_id).ok_or(CoreError::NotFound)?;
     persistence::save_chat(chat_db, session)?;
@@ -820,7 +870,7 @@ fn persist_chat(d: &Display, chat_id: &str) -> Result<(), CoreError> {
 
 /// `None` for an empty string, the empty-means-unset convention shared with
 /// nicknames and a group's optional name/description.
-fn non_empty(s: &str) -> Option<String> {
+pub(crate) fn non_empty(s: &str) -> Option<String> {
     if s.is_empty() {
         None
     } else {
@@ -891,6 +941,13 @@ fn check_live(account: &ChatAccount, convo_id: &str) -> Result<(), CoreError> {
     }
 }
 
+/// [`check_live`], and fails too for a group the account left or was removed from.
+pub(crate) fn check_open(account: &ChatAccount, convo_id: &str) -> Result<(), CoreError> {
+    check_live(account, convo_id)?;
+    let membership = account.with_display(|d| d.state.chats.get(convo_id).map(|s| s.membership));
+    membership.unwrap_or_default().check_open()
+}
+
 /// The protocol `convo_id` runs. A client error is logged and reads as
 /// unknown.
 fn protocol(account: &ChatAccount, convo_id: &str) -> Option<String> {
@@ -910,7 +967,7 @@ fn protocol(account: &ChatAccount, convo_id: &str) -> Option<String> {
 /// Fails while nothing can be sent without going against the caller's anonymity
 /// setting. Asked before the client is, which logs a group's message as sent
 /// even when its publish fails.
-fn check_can_send() -> Result<(), CoreError> {
+pub(crate) fn check_can_send() -> Result<(), CoreError> {
     anonymity::check().map_err(CoreError::NotSent)
 }
 
@@ -1023,16 +1080,9 @@ pub(crate) fn create_conversation(
         d.state.chats.insert(
             chat_id.clone(),
             ChatSession {
-                chat_id: chat_id.clone(),
-                nickname: None,
-                kind: ConversationKind::Direct,
-                name: None,
-                description: None,
                 protocol,
                 peer: Some(peer_address.to_owned()),
-                messages: Vec::new(),
-                older_messages: 0,
-                history_only: false,
+                ..ChatSession::new(&chat_id, ConversationKind::Direct)
             },
         );
         persist_chat(d, &chat_id)
@@ -1051,7 +1101,7 @@ pub(crate) fn create_conversation(
 }
 
 /// Create a GroupV3 conversation with this installation as its only member;
-/// peers are invited afterwards via [`add_group_members`]. `name` and `desc` are
+/// peers are invited afterwards via [`group::add_members`]. `name` and `desc` are
 /// the group's shared metadata, carried to every joiner; both may be empty.
 /// Returns the conversation's handle.
 pub(crate) fn create_group_conversation(
@@ -1071,20 +1121,15 @@ pub(crate) fn create_group_conversation(
         d.state.chats.insert(
             chat_id.clone(),
             ChatSession {
-                chat_id: chat_id.clone(),
-                nickname: None,
-                kind: ConversationKind::Group,
                 name: non_empty(name),
                 description: non_empty(desc),
                 protocol,
-                peer: None,
-                messages: Vec::new(),
-                older_messages: 0,
-                history_only: false,
+                ..ChatSession::new(&chat_id, ConversationKind::Group)
             },
         );
         persist_chat(d, &chat_id)
     })?;
+    group::refresh(account, &chat_id);
     let handle = account.handle(&chat_id);
     crate::emit_conversation_created(
         &handle,
@@ -1096,25 +1141,6 @@ pub(crate) fn create_group_conversation(
     );
 
     Ok(handle)
-}
-
-/// Invite every installation the accounts at `peer_addresses` endorse into an
-/// existing group conversation, in one commit. This installation commits the
-/// add at once and sends the welcomes when it finalizes that commit, about two
-/// minutes later, so the peers join some time after this returns. Until then a
-/// further add from this installation fails, unless it names only current
-/// members.
-pub(crate) fn add_group_members(
-    convo: &ConvoHandle,
-    peer_addresses: &[&str],
-) -> Result<(), CoreError> {
-    let (account, convo_id) = (accounts::find(convo.account.as_ref())?, &convo.convo_id);
-    check_live(&account, convo_id)?;
-    check_can_send()?;
-
-    account.with_client(|client| client.add_group_participants(convo_id, peer_addresses))??;
-    crate::emit_conversation_updated(&account.handle(convo_id));
-    Ok(())
 }
 
 /// The roster of the conversation `convo_id`, one [`GroupMember`] per
@@ -1131,11 +1157,17 @@ pub(crate) fn list_group_members(convo: &ConvoHandle) -> Vec<GroupMember> {
     if check_live(&account, convo_id).is_err() {
         return Vec::new();
     }
+    let has_roles = account.with_display(|d| {
+        let session = d.state.chats.get(convo_id);
+        session.is_some_and(|s| s.kind == ConversationKind::Group)
+    });
     let roster = account.with_client(|client| {
-        Ok::<_, ClientError>((client.members(convo_id)?, client.pending_members(convo_id)?))
+        let roles = client.group_roles(convo_id).ok().filter(|_| has_roles);
+        let (members, invited) = (client.members(convo_id)?, client.pending_members(convo_id)?);
+        Ok::<_, ClientError>((members, invited, roles))
     });
     match roster {
-        Ok(Ok((committed, mut invited))) => {
+        Ok(Ok((committed, mut invited, roles))) => {
             // libchat lists both sides of a DirectV2 conversation as invited too.
             invited.retain(|i| committed.iter().all(|m| m.signer_key != i.signer_key));
             committed
@@ -1145,6 +1177,10 @@ pub(crate) fn list_group_members(convo: &ConvoHandle) -> Vec<GroupMember> {
                 .map(|(member, pending)| GroupMember {
                     address: member.account.to_string(),
                     pending,
+                    role: roles
+                        .as_ref()
+                        .map_or("", |roles| group::role_str(roles.role_of(&member.account)))
+                        .to_owned(),
                 })
                 .collect()
         }
@@ -1224,7 +1260,7 @@ pub(crate) fn get_conversation_status(convo: &ConvoHandle) -> &'static str {
 /// whether there is anything to do, is libchat's call.
 pub(crate) fn repair_conversation(convo: &ConvoHandle) -> Result<(), CoreError> {
     let (account, convo_id) = (accounts::find(convo.account.as_ref())?, &convo.convo_id);
-    check_live(&account, convo_id)?;
+    check_open(&account, convo_id)?;
     account.with_client(|client| client.repair_conversation(convo_id))??;
     tracing::info!("repair_conversation {convo_id}");
     Ok(())
@@ -1259,6 +1295,9 @@ fn conversations(account: &ChatAccount) -> Vec<Conversation> {
                     .last()
                     .map(|m| m.content.chars().take(PREVIEW_MAX_CHARS).collect()),
                 history_only: s.history_only,
+                own_role: s.membership.role().to_owned(),
+                invite_policy: s.membership.invite_policy().to_owned(),
+                left: s.membership == Membership::Left,
             })
             .collect()
     })
@@ -1351,7 +1390,7 @@ fn mark_sending(d: &Display, convo_id: &str, message_id: &str) -> Result<(), Cor
 /// whoever has it already drops the copy.
 pub(crate) fn resend_message(convo: &ConvoHandle, message_id: &str) -> Result<(), CoreError> {
     let (account, convo_id) = (accounts::find(convo.account.as_ref())?, &convo.convo_id);
-    check_live(&account, convo_id)?;
+    check_open(&account, convo_id)?;
     check_can_send()?;
     let _sending = account.lock_sends();
     account.with_display(|d| check_resendable(d, convo_id, message_id))?;
@@ -1413,7 +1452,7 @@ fn send_text(convo: &ConvoHandle, content: &str, body: &[u8]) -> Result<String, 
     // The convo must exist before we encrypt+send. A concurrent delete between
     // this check and the record below is a benign race (the message goes out but
     // isn't kept for a convo the user just removed).
-    check_live(&account, convo_id)?;
+    check_open(&account, convo_id)?;
     check_can_send()?;
     check_size(body.len(), anonymity::mix_only())?;
 
@@ -1449,7 +1488,7 @@ pub(crate) fn set_reaction(
 ) -> Result<(), CoreError> {
     let (account, convo_id) = (accounts::find(convo.account.as_ref())?, &convo.convo_id);
     reaction::validate(emoji).map_err(CoreError::BadContent)?;
-    check_live(&account, convo_id)?;
+    check_open(&account, convo_id)?;
     let own = account.address.to_string();
     let _sending = account.lock_sends();
     let is_on = account.with_display(|d| {
@@ -1528,7 +1567,7 @@ pub(crate) fn send_typed_message(
         in_reply_to: content.in_reply_to.as_deref().and_then(non_empty),
     })
     .map_err(CoreError::BadContent)?;
-    check_live(&account, convo_id)?;
+    check_open(&account, convo_id)?;
     check_can_send()?;
     check_size(body.len(), anonymity::mix_only())?;
 
@@ -1623,14 +1662,17 @@ pub(crate) fn set_conversation_nickname(
 pub(crate) fn delete_conversation(convo: &ConvoHandle) -> Result<(), CoreError> {
     let (account, convo_id) = (accounts::find(convo.account.as_ref())?, &convo.convo_id);
     account.with_display_mut(|d| {
-        if !d.state.chats.contains_key(convo_id) {
-            return Err(CoreError::NotFound);
-        }
+        let session = d.state.chats.get(convo_id).ok_or(CoreError::NotFound)?;
+        // Nothing more arrives for a group the account is out of, except an invite
+        // back into it.
+        let is_out = session.membership.check_open().is_err();
         let chat_db = d.chat_db.as_mut().ok_or(CoreError::NotInit)?;
-        persistence::delete_chat(chat_db, convo_id)?;
+        persistence::delete_chat(chat_db, convo_id, is_out)?;
         d.state.chats.remove(convo_id);
-        d.state.deleted.insert(convo_id.to_owned());
-        Ok(())
+        if !is_out {
+            d.state.deleted.insert(convo_id.to_owned());
+        }
+        Ok::<_, CoreError>(())
     })?;
     crate::emit_conversation_deleted(&account.handle(convo_id));
     Ok(())
@@ -1704,23 +1746,15 @@ pub(crate) fn record_conversation_started(
     convo_id: &str,
     kind: ConversationKind,
 ) {
-    // A joiner learns a group's name and description from the client, not from a
-    // local argument; a direct conversation carries none. Read it before taking
-    // the display lock so the client and display locks are never nested.
-    let (name, description) = if kind == ConversationKind::Group {
-        match account.with_client(|client| client.group_metadata(convo_id)) {
-            Ok(Ok(meta)) => (non_empty(&meta.name), non_empty(&meta.desc)),
-            Ok(Err(e)) => {
-                tracing::warn!("group_metadata failed: {e}");
-                (None, None)
-            }
-            Err(e) => {
-                tracing::warn!("group_metadata: {e}");
-                (None, None)
-            }
-        }
-    } else {
-        (None, None)
+    // A joiner learns a group's name and roles from the client, not from a local
+    // argument; a direct conversation carries none. Read before taking the display
+    // lock, as `protocol` is.
+    let details = match kind {
+        ConversationKind::Group => account
+            .with_client(|client| Details::read(client, convo_id))
+            .inspect_err(|e| tracing::warn!("reading a group's details: {e}"))
+            .ok(),
+        ConversationKind::Direct => None,
     };
     let protocol = protocol(account, convo_id);
     account.with_display_mut(|d| {
@@ -1733,6 +1767,9 @@ pub(crate) fn record_conversation_started(
         if let Some(session) = d.state.chats.get_mut(convo_id) {
             if std::mem::take(&mut session.history_only) {
                 session.protocol = protocol;
+                if let Some(details) = details {
+                    details.apply(session);
+                }
                 if let Err(e) = persist_chat(d, convo_id) {
                     tracing::error!("saving a conversation failed after an invite back: {e}");
                 }
@@ -1740,21 +1777,15 @@ pub(crate) fn record_conversation_started(
             }
             return;
         }
-        d.state.chats.insert(
-            convo_id.to_owned(),
-            ChatSession {
-                chat_id: convo_id.to_owned(),
-                nickname: None,
-                kind,
-                name: name.clone(),
-                description: description.clone(),
-                protocol,
-                peer: None,
-                messages: Vec::new(),
-                older_messages: 0,
-                history_only: false,
-            },
-        );
+        let mut session = ChatSession {
+            protocol,
+            ..ChatSession::new(convo_id, kind)
+        };
+        if let Some(details) = details {
+            details.apply(&mut session);
+        }
+        let (name, description) = (session.name.clone(), session.description.clone());
+        d.state.chats.insert(convo_id.to_owned(), session);
         crate::emit_conversation_created(
             &account.handle(convo_id),
             false,
@@ -1803,21 +1834,9 @@ pub(crate) fn record_message_received(
             .state
             .chats
             .entry(convo_id.to_owned())
-            .or_insert_with(|| ChatSession {
-                chat_id: convo_id.to_owned(),
-                nickname: None,
-                // Defensive fallback: ConversationStarted normally creates the
-                // session with the real kind and metadata before any message
-                // lands here.
-                kind: ConversationKind::default(),
-                name: None,
-                description: None,
-                protocol: None,
-                peer: None,
-                messages: Vec::new(),
-                older_messages: 0,
-                history_only: false,
-            });
+            // Defensive fallback: ConversationStarted normally creates the session
+            // with the real kind and metadata before any message lands here.
+            .or_insert_with(|| ChatSession::new(convo_id, ConversationKind::default()));
         let peer_learned = session.kind == ConversationKind::Direct && session.peer.is_none();
         if peer_learned {
             session.peer = Some(sender.to_owned());
@@ -1863,45 +1882,52 @@ pub(crate) fn record_message_received(
 }
 
 /// Surface a group roster change (the client's `ConversationMembersChanged`
-/// event). No-op for a locally-deleted or unknown conversation. Called from the
-/// event consumer thread; takes only the display lock, so it never waits on the
-/// client.
+/// event), which can change the account's role: once the last admin is gone,
+/// everybody is one. No-op for a locally-deleted or unknown conversation. Like the
+/// next two it is called from the event consumer thread.
 pub(crate) fn record_members_changed(account: &ChatAccount, convo_id: &str) {
-    account.with_display(|d| {
-        if d.state.deleted.contains(convo_id) || !d.state.chats.contains_key(convo_id) {
-            return;
-        }
-        crate::emit_members_changed(&account.handle(convo_id));
-    });
+    if !group::is_listed(account, convo_id) {
+        return;
+    }
+    let is_news = group::refresh(account, convo_id);
+    let handle = account.handle(convo_id);
+    crate::emit_members_changed(&handle);
+    if is_news {
+        crate::emit_conversation_updated(&handle);
+    }
 }
 
 /// Surface a conversation's new status (the client's
-/// `ConversationStatusChanged` event). Called from the event consumer thread;
-/// takes only the display lock.
+/// `ConversationStatusChanged` event). "closed" says that the account is out of the
+/// group, which its conversation reads back by then.
 pub(crate) fn record_conversation_status_changed(
     account: &ChatAccount,
     convo_id: &str,
     status: ConvoStatus,
 ) {
-    let status = status::status_str(status);
-    account.with_display(|d| {
-        if d.state.deleted.contains(convo_id) || !d.state.chats.contains_key(convo_id) {
-            return;
-        }
-        crate::emit_conversation_status_changed(&account.handle(convo_id), status);
-    });
+    if !group::is_listed(account, convo_id) {
+        return;
+    }
+    let handle = account.handle(convo_id);
+    if group::refresh(account, convo_id) {
+        crate::emit_conversation_updated(&handle);
+    }
+    crate::emit_conversation_status_changed(&handle, status::status_str(status));
 }
 
 /// Surface that this installation was brought back into a conversation (the
-/// client's `ConversationRejoined` event). Called from the event consumer
-/// thread; takes only the display lock.
+/// client's `ConversationRejoined` event): repaired, or invited again after it left
+/// or was removed. One that was deleted in between is a new one.
 pub(crate) fn record_conversation_rejoined(account: &ChatAccount, convo_id: &str) {
-    account.with_display(|d| {
-        if d.state.deleted.contains(convo_id) || !d.state.chats.contains_key(convo_id) {
-            return;
-        }
-        crate::emit_conversation_rejoined(&account.handle(convo_id));
-    });
+    if !group::is_listed(account, convo_id) {
+        record_conversation_started(account, convo_id, ConversationKind::Group);
+        return;
+    }
+    let handle = account.handle(convo_id);
+    if group::refresh(account, convo_id) {
+        crate::emit_conversation_updated(&handle);
+    }
+    crate::emit_conversation_rejoined(&handle);
 }
 
 /// Record that the network took a message this installation sent (the client's
@@ -2249,18 +2275,7 @@ mod tests {
     }
 
     fn direct_chat(chat_id: &str) -> ChatSession {
-        ChatSession {
-            chat_id: chat_id.into(),
-            nickname: None,
-            kind: ConversationKind::Direct,
-            name: None,
-            description: None,
-            protocol: None,
-            peer: None,
-            messages: Vec::new(),
-            older_messages: 0,
-            history_only: false,
-        }
+        ChatSession::new(chat_id, ConversationKind::Direct)
     }
 
     /// An account with no client, for what only its display holds.

@@ -152,7 +152,8 @@ pub(crate) struct CatchUp {
     pub(crate) publisher: SdkPublisher,
     pub(crate) live: Live,
     pub(crate) feeds: Sender<Feed>,
-    /// Set by the event consumer: a conversation started, whose address is new.
+    /// Set by the event consumer: a conversation started, or an invite back came,
+    /// so its address is new.
     pub(crate) has_new_address: Arc<AtomicBool>,
 }
 
@@ -290,7 +291,10 @@ impl CatchUp {
         Ok(())
     }
 
-    fn new_addresses(&self, asked: &Asked) -> Result<Vec<String>, String> {
+    fn new_addresses(&self, asked: &mut Asked) -> Result<Vec<String>, String> {
+        for address in self.publisher.take_dropped() {
+            asked.addresses.remove(&address);
+        }
         let mut addresses = self
             .account
             .with_client(|client| client.delivery_addresses())

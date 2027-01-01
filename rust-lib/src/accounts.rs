@@ -364,6 +364,7 @@ impl Wiring {
             reports: Reports::new(reports_tx, scope),
             fetched_tx: self.fetched_tx.clone(),
             sends: Arc::<AtomicU64>::default(),
+            dropped: Arc::default(),
         };
         (
             SdkDelivery::new(inbound_rx, reports_rx, publisher.clone()),

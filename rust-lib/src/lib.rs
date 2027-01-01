@@ -45,6 +45,7 @@ mod catch_up;
 mod content;
 mod delivery;
 mod display_name;
+mod group;
 mod inbound;
 mod logging;
 mod mix_parts;
@@ -95,6 +96,11 @@ fn with_wiring<R>(f: impl FnOnce(&Wiring) -> Result<R, CoreError>) -> Result<R, 
         Ok(None) => Err(CoreError::NotInit.to_string()),
         Err(_) => Err(ERR_LOCK_POISONED.to_string()),
     }
+}
+
+/// The answer of a call that returns nothing.
+fn done(outcome: Result<(), CoreError>) -> Result<Value, String> {
+    outcome.map(|()| Value::Null).map_err(|e| e.to_string())
 }
 
 /// Start the accounts beside the primary one that are not running: at the first
@@ -260,9 +266,54 @@ impl ChatModule for ChatModuleImpl {
         let peer_addresses: Vec<String> =
             serde_json::from_value(peer_addresses).map_err(|e| e.to_string())?;
         let peer_addresses: Vec<&str> = peer_addresses.iter().map(String::as_str).collect();
-        actions::add_group_members(&convo_id.into(), &peer_addresses)
-            .map(|()| Value::Null)
-            .map_err(|e| e.to_string())
+        done(group::add_members(&convo_id.into(), &peer_addresses))
+    }
+
+    fn remove_group_members(
+        &mut self,
+        convo_id: String,
+        addresses: Value,
+    ) -> Result<Value, String> {
+        let addresses: Vec<String> =
+            serde_json::from_value(addresses).map_err(|e| e.to_string())?;
+        let addresses: Vec<&str> = addresses.iter().map(String::as_str).collect();
+        done(group::remove_members(&convo_id.into(), &addresses))
+    }
+
+    fn leave_group(&mut self, convo_id: String) -> Result<Value, String> {
+        done(group::leave(&convo_id.into()))
+    }
+
+    fn set_group_metadata(
+        &mut self,
+        convo_id: String,
+        name: String,
+        desc: String,
+    ) -> Result<Value, String> {
+        done(group::set_metadata(&convo_id.into(), &name, &desc))
+    }
+
+    fn set_member_role(
+        &mut self,
+        convo_id: String,
+        address: String,
+        role: String,
+    ) -> Result<Value, String> {
+        done(
+            group::parse_role(&role)
+                .and_then(|role| group::set_role(&convo_id.into(), &address, role)),
+        )
+    }
+
+    fn set_invite_policy(&mut self, convo_id: String, policy: String) -> Result<Value, String> {
+        done(
+            group::parse_invite_policy(&policy)
+                .and_then(|policy| group::set_invite_policy(&convo_id.into(), policy)),
+        )
+    }
+
+    fn list_pending_group_changes(&mut self, convo_id: String) -> Vec<GroupChange> {
+        group::pending_changes(&convo_id.into())
     }
 
     fn list_conversations(&mut self) -> Vec<Conversation> {

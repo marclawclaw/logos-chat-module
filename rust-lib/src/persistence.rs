@@ -31,6 +31,7 @@ use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::content::{self, Text};
+use crate::group::Membership;
 use crate::reaction::Reaction;
 
 /// The module's own tables. A change to them is a new migration appended here.
@@ -142,6 +143,27 @@ pub(crate) struct ChatSession {
     /// The client holds no conversation for it, as for one from before libchat's
     /// state was kept, so it is kept for its history only.
     pub history_only: bool,
+    /// What the account is in it. libchat keeps it, so it is read from there at init.
+    pub membership: Membership,
+}
+
+impl ChatSession {
+    /// One that nothing is known of yet but its kind.
+    pub(crate) fn new(chat_id: &str, kind: ConversationKind) -> Self {
+        Self {
+            chat_id: chat_id.to_owned(),
+            nickname: None,
+            kind,
+            name: None,
+            description: None,
+            protocol: None,
+            peer: None,
+            messages: Vec::new(),
+            older_messages: 0,
+            history_only: false,
+            membership: Membership::default(),
+        }
+    }
 }
 
 /// Everything the module persists, as read back at init.
@@ -198,17 +220,14 @@ pub(crate) fn load_state(conn: &Connection) -> rusqlite::Result<AppState> {
     let mut stmt = conn
         .prepare("SELECT chat_id, kind, nickname, name, description, peer, protocol FROM chats")?;
     let rows = stmt.query_map([], |row| {
+        let chat_id: String = row.get(0)?;
         Ok(ChatSession {
-            chat_id: row.get(0)?,
-            kind: row.get(1)?,
             nickname: row.get(2)?,
             name: row.get(3)?,
             description: row.get(4)?,
             peer: row.get(5)?,
             protocol: row.get(6)?,
-            messages: Vec::new(),
-            older_messages: 0,
-            history_only: false,
+            ..ChatSession::new(&chat_id, row.get(1)?)
         })
     })?;
     for session in rows {
@@ -336,8 +355,13 @@ pub(crate) fn typed_messages(
     .collect()
 }
 
-/// Delete a chat and its messages, and keep its tombstone, in one transaction.
-pub(crate) fn delete_chat(conn: &mut Connection, chat_id: &str) -> rusqlite::Result<()> {
+/// Delete a chat and its messages, and keep its tombstone unless an invite may
+/// open it again, in one transaction.
+pub(crate) fn delete_chat(
+    conn: &mut Connection,
+    chat_id: &str,
+    may_reopen: bool,
+) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     MessageStore::new(&tx).delete_chat(chat_id)?;
     tx.execute("DELETE FROM typed_messages WHERE chat_id = ?1", [chat_id])?;
@@ -346,10 +370,12 @@ pub(crate) fn delete_chat(conn: &mut Connection, chat_id: &str) -> rusqlite::Res
     tx.execute("DELETE FROM deliveries WHERE convo_id = ?1", [chat_id])?;
     tx.execute("DELETE FROM reactions WHERE convo_id = ?1", [chat_id])?;
     tx.execute("DELETE FROM chats WHERE chat_id = ?1", [chat_id])?;
-    tx.execute(
-        "INSERT OR IGNORE INTO deleted_chats (chat_id) VALUES (?1)",
-        [chat_id],
-    )?;
+    if !may_reopen {
+        tx.execute(
+            "INSERT OR IGNORE INTO deleted_chats (chat_id) VALUES (?1)",
+            [chat_id],
+        )?;
+    }
     tx.commit()
 }
 
@@ -622,18 +648,7 @@ mod tests {
     const KEY: &str = "rust-chat-test";
 
     fn chat(chat_id: &str, kind: ConversationKind) -> ChatSession {
-        ChatSession {
-            chat_id: chat_id.into(),
-            nickname: None,
-            kind,
-            name: None,
-            description: None,
-            protocol: None,
-            peer: None,
-            messages: Vec::new(),
-            older_messages: 0,
-            history_only: false,
-        }
+        ChatSession::new(chat_id, kind)
     }
 
     fn message(chat_id: &str, content: &str) -> Message {
@@ -785,7 +800,7 @@ mod tests {
         let direct = chat("direct", ConversationKind::Direct);
         record_message(&mut conn, Some(&direct), &message("direct", "hi saro")).unwrap();
 
-        delete_chat(&mut conn, "direct").unwrap();
+        delete_chat(&mut conn, "direct", false).unwrap();
 
         let state = load_state(&conn).unwrap();
         assert!(state.chats.is_empty());
@@ -829,7 +844,7 @@ mod tests {
         assert_eq!(page(&conn, 1, 10), [(2, b"two".to_vec(), false)]);
         assert_eq!(load_state(&conn).unwrap().chats["direct"].messages.len(), 1);
 
-        delete_chat(&mut conn, "direct").unwrap();
+        delete_chat(&mut conn, "direct", false).unwrap();
         assert!(page(&conn, 0, 10).is_empty());
         assert_eq!(typed_messages(&conn, "other", 0, 10).unwrap().len(), 1);
     }

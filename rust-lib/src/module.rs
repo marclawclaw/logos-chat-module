@@ -19,9 +19,9 @@
 //! A mutation locks the client (for the libchat call) then the display (to
 //! record the result), never the reverse, so the two can't deadlock. No thread
 //! holds the locks of two accounts, so one account's slow call never blocks
-//! another's. Inbound decryption runs inside each client's own worker; its event
-//! consumer takes only the display lock to record the result, so it never waits
-//! on the client lock either.
+//! another's. Inbound decryption runs inside each client's own worker. Its event
+//! consumer takes only the display lock to record a message, and the client lock
+//! too where it reads what libchat says of a group.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};

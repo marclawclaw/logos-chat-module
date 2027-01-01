@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
 use base64::engine::general_purpose::STANDARD;
@@ -187,6 +187,10 @@ impl DeliveryService for SdkDelivery {
         self.publisher.subscribe(delivery_address)
     }
 
+    fn unsubscribe(&mut self, delivery_address: &str) -> Result<(), String> {
+        self.publisher.unsubscribe(delivery_address)
+    }
+
     fn fetch_messages(
         &mut self,
         delivery_address: &str,
@@ -231,30 +235,26 @@ pub(crate) struct SdkPublisher {
     pub(crate) fetched_tx: Sender<MessageReceivedEvent>,
     /// Numbers the receipts `publish` returns.
     pub(crate) sends: Arc<AtomicU64>,
+    /// The addresses the core unsubscribed since [`Self::take_dropped`].
+    pub(crate) dropped: Arc<Mutex<Vec<String>>>,
 }
 
 impl SdkPublisher {
     /// Routes nothing to the account any more, and unsubscribes the topics no
     /// other account needs.
     pub(crate) fn leave(&self) {
-        let Subscriber {
-            node,
-            routes,
-            scope,
-            ..
-        } = &self.subscriber;
-        routes.leave(&self.inbox, |topic| {
-            let scope = *scope;
-            node.unsubscribe(
-                topic,
-                Box::new(move |res| {
-                    if let Err(e) = delivery_outcome(res) {
-                        let _scope = scope.enter();
-                        tracing::warn!("delivery_module.unsubscribe failed: {e}");
-                    }
-                }),
-            );
-        });
+        let Subscriber { routes, .. } = &self.subscriber;
+        routes.leave(&self.inbox, |_| true, |topic| self.subscriber.stop(topic));
+    }
+
+    /// The addresses the core unsubscribed since the last call. What they get later,
+    /// if it subscribes them again, the account doesn't hear until then.
+    pub(crate) fn take_dropped(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock_dropped())
+    }
+
+    fn lock_dropped(&self) -> MutexGuard<'_, Vec<String>> {
+        self.dropped.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Publishes the invites that failed a while ago again.
@@ -406,6 +406,20 @@ pub(crate) struct Subscriber {
 }
 
 impl Subscriber {
+    /// Unsubscribes `topic` with delivery_module.
+    fn stop(&self, topic: &str) {
+        let scope = self.scope;
+        self.node.unsubscribe(
+            topic,
+            Box::new(move |res| {
+                if let Err(e) = delivery_outcome(res) {
+                    let _scope = scope.enter();
+                    tracing::warn!("delivery_module.unsubscribe failed: {e}");
+                }
+            }),
+        );
+    }
+
     /// Subscribes `topic` with delivery_module, unless no account needs it any
     /// more.
     pub(crate) fn send_if_needed(&self, topic: &str) {
@@ -519,6 +533,18 @@ impl DeliveryService for SdkPublisher {
             self.subscriber.send(&topic);
             Ok(())
         })
+    }
+
+    fn unsubscribe(&mut self, delivery_address: &str) -> Result<(), String> {
+        let topic = content_topic_for(delivery_address);
+        let Subscriber { routes, .. } = &self.subscriber;
+        routes.leave(
+            &self.inbox,
+            |held| held == topic,
+            |topic| self.subscriber.stop(topic),
+        );
+        self.lock_dropped().push(delivery_address.to_owned());
+        Ok(())
     }
 
     fn fetch_messages(

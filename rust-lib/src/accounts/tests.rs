@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use logos_generic_chat::{ChangeFailure, GroupChange, InvitePolicy, Role};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tracing_subscriber::fmt::MakeWriter;
@@ -18,12 +19,13 @@ use tracing_subscriber::layer::SubscriberExt;
 
 use super::*;
 use crate::actions::{
-    create_conversation, delete_conversation, get_messages, get_typed_messages, list_conversations,
-    resend_message, send_message, send_reply, send_typed_message, set_conversation_nickname,
-    set_display_name, set_reaction,
+    create_conversation, create_group_conversation, delete_conversation, get_messages,
+    get_typed_messages, list_conversations, list_group_members, resend_message, send_message,
+    send_reply, send_typed_message, set_conversation_nickname, set_display_name, set_reaction,
 };
 use crate::anonymity::{self, Anonymity};
 use crate::delivery::{delivery_info, Answer};
+use crate::group;
 use crate::mix_parts;
 use crate::{Conversation, Message, TypedContent};
 
@@ -196,20 +198,25 @@ impl Network {
         message.message_hash
     }
 
-    /// A page of what was sent on the topics and in the range of `query`.
+    /// A page of what `query` asks for, by hash or by topics and range.
     fn answer(&self, query: &Value) -> Value {
-        let topics = query["contentTopics"].as_array().unwrap();
-        let (start, end) = (&query["timeStart"], &query["timeEnd"]);
-        let (start, end) = (start.as_i64().unwrap(), end.as_i64().unwrap());
-        assert!(topics.len() <= 10 && end - start <= 24 * 3_600_000_000_000);
+        let is_asked_for = |m: &MessageReceivedEvent| {
+            if let Some(hashes) = query["messageHashes"].as_array() {
+                return hashes.contains(&json!(m.message_hash));
+            }
+            let topics = query["contentTopics"].as_array().unwrap();
+            let (start, end) = (&query["timeStart"], &query["timeEnd"]);
+            let (start, end) = (start.as_i64().unwrap(), end.as_i64().unwrap());
+            assert!(topics.len() <= 10 && end - start <= 24 * 3_600_000_000_000);
+            topics.contains(&json!(m.content_topic)) && (start..end).contains(&m.timestamp)
+        };
         let after = query["paginationCursor"].as_str().unwrap_or_default();
         let found: Vec<Value> = self
             .stored
             .lock()
             .unwrap()
             .iter()
-            .filter(|m| topics.contains(&json!(m.content_topic)))
-            .filter(|m| (start..end).contains(&m.timestamp) && *m.message_hash > *after)
+            .filter(|m| is_asked_for(m) && *m.message_hash > *after)
             .map(|m| {
                 json!({"messageHash": m.message_hash, "message": {
                     "payload": STANDARD.encode(&m.payload),
@@ -1430,4 +1437,386 @@ fn replies_and_reactions_go_both_ways_and_outlive_a_restart() {
     assert_eq!(reactions(&saros, "ahoy").len(), 2);
     let reply = messages(&rayas).pop().unwrap();
     assert_eq!(reply.in_reply_to, Some(id_of(&rayas, "ahoy")));
+}
+
+// ── Running a group ──────────────────────────────────────────────────────────
+
+fn conversation(handle: &str) -> Option<Conversation> {
+    list_conversations()
+        .into_iter()
+        .find(|c| c.convo_id == handle)
+}
+
+/// The addresses in a group with their roles, those invited and not yet in apart.
+fn roster(handle: &str) -> Vec<(String, String)> {
+    let members = list_group_members(&handle.to_owned().into());
+    let members = members.into_iter().filter(|m| !m.pending);
+    let mut roster: Vec<_> = members.map(|m| (m.address, m.role)).collect();
+    roster.sort();
+    roster
+}
+
+fn roles(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut expected: Vec<_> = expected
+        .iter()
+        .map(|(address, role)| (address.to_string(), role.to_string()))
+        .collect();
+    expected.sort();
+    expected
+}
+
+fn wait_for_roster(handle: &str, expected: &[(&str, &str)]) {
+    let expected = roles(expected);
+    wait_for("the roster", || (roster(handle) == expected).then_some(()));
+}
+
+/// The events of this name for the conversation, each without its name.
+fn events_of(name: &str, handle: &str) -> Vec<Value> {
+    let events = events().lock().unwrap();
+    let those = events
+        .iter()
+        .filter(|(n, args)| n == name && args[0] == handle);
+    those.map(|(_, args)| args.clone()).collect()
+}
+
+fn refusal(outcome: Result<(), CoreError>) -> String {
+    outcome.unwrap_err().to_string()
+}
+
+/// A group that the primary account makes, with the accounts at `guests` in it.
+fn group_of(name: &str, guests: &[&str]) -> String {
+    let convo = create_group_conversation(&primary(), name, "").unwrap();
+    group::add_members(&convo.clone().into(), guests).unwrap();
+    for guest in guests {
+        wait_for("the guest", || conversation(&format!("{guest}.{convo}")));
+    }
+    wait_for("the whole roster", || {
+        (roster(&convo).len() == guests.len() + 1).then_some(())
+    });
+    convo
+}
+
+/// Both hear each other in the conversation, `one` first.
+fn hear_each_other(one: &str, other: &str, text: &str) {
+    for (from, to) in [(one, other), (other, one)] {
+        let text = format!("{text} from {from}");
+        send(from, &text);
+        wait_for(&text, || heard(to).contains(&text).then_some(()));
+    }
+}
+
+#[test]
+fn an_admin_runs_a_group() {
+    let instance = Instance::new();
+    let running = instance.start();
+    let saro = actions::get_address();
+    let raya = create(&running.wiring, "", false).unwrap();
+    let pax = create(&running.wiring, "", false).unwrap();
+    let convo = group_of("weekend", &[&raya, &pax]);
+    let (rayas, paxs) = (format!("{raya}.{convo}"), format!("{pax}.{convo}"));
+
+    let made = conversation(&convo).unwrap();
+    assert_eq!(
+        (&*made.own_role, &*made.invite_policy),
+        ("admin", "everyone")
+    );
+    let joined = conversation(&rayas).unwrap();
+    assert_eq!((&*joined.own_role, joined.left), ("member", false));
+    wait_for_roster(
+        &paxs,
+        &[(&saro, "admin"), (&raya, "member"), (&pax, "member")],
+    );
+
+    // Who is no admin may change nothing.
+    let not_an_admin = "only an admin of this group can do that";
+    let as_raya = || ConvoHandle::from(rayas.clone());
+    for refused in [
+        group::set_metadata(&as_raya(), "mine", ""),
+        group::set_role(&as_raya(), &raya, Role::Admin),
+        group::set_invite_policy(&as_raya(), InvitePolicy::Admins),
+        group::remove_members(&as_raya(), &[&pax]),
+    ] {
+        assert_eq!(refusal(refused), not_an_admin);
+    }
+
+    // What an admin asks for waits, and then everybody has it.
+    let as_saro = || ConvoHandle::from(convo.clone());
+    group::set_metadata(&as_saro(), "sailing", "on Sunday").unwrap();
+    group::set_role(&as_saro(), &raya, Role::Admin).unwrap();
+    group::set_invite_policy(&as_saro(), InvitePolicy::Admins).unwrap();
+    let waiting = group::pending_changes(&as_saro());
+    let waiting: Vec<_> = waiting
+        .into_iter()
+        .map(|c| (c.change, c.name, c.address, c.role, c.invite_policy))
+        .collect();
+    assert_eq!(
+        waiting,
+        [
+            ("metadata".into(), Some("sailing".into()), None, None, None),
+            (
+                "role".into(),
+                None,
+                Some(raya.clone()),
+                Some("admin".into()),
+                None
+            ),
+            (
+                "invite_policy".into(),
+                None,
+                None,
+                None,
+                Some("admins".into())
+            ),
+        ]
+    );
+    for handle in [&convo, &rayas, &paxs] {
+        wait_for("the changes", || {
+            let c = conversation(handle)?;
+            let is_admin = *handle != paxs;
+            (c.name.as_deref() == Some("sailing")
+                && c.description.as_deref() == Some("on Sunday")
+                && c.invite_policy == "admins"
+                && c.own_role == if is_admin { "admin" } else { "member" })
+            .then_some(())
+        });
+        assert!(raised("conversation_updated", handle));
+    }
+    wait_for("nothing to wait for", || {
+        group::pending_changes(&as_saro()).is_empty().then_some(())
+    });
+    let mira = instance.peer();
+    let as_pax = ConvoHandle::from(paxs.clone());
+    assert_eq!(
+        refusal(group::add_members(&as_pax, &[&mira.address()])),
+        not_an_admin
+    );
+
+    // The admin she was made takes pax out, who keeps what he has.
+    hear_each_other(&convo, &paxs, "before");
+    group::remove_members(&as_raya(), &[&pax]).unwrap();
+    wait_for("the end", || {
+        (actions::get_conversation_status(&as_pax) == "closed").then_some(())
+    });
+    for handle in [&convo, &rayas] {
+        wait_for_roster(handle, &[(&saro, "admin"), (&raya, "admin")]);
+        assert!(raised("members_changed", handle));
+    }
+    let over = conversation(&paxs).unwrap();
+    assert_eq!(over.name.as_deref(), Some("sailing"));
+    assert_eq!(
+        (&*over.own_role, over.left, over.history_only),
+        ("", false, false)
+    );
+    assert!(raised("conversation_status_changed", &paxs));
+    assert_eq!(messages(&paxs).len(), 2);
+    let removed = "you were removed from this group";
+    assert_eq!(refusal(send_message(&as_pax, "hello?")), removed);
+    assert_eq!(refusal(group::leave(&as_pax)), removed);
+    assert_eq!(refusal(group::set_metadata(&as_pax, "x", "")), removed);
+    hear_each_other(&convo, &rayas, "after");
+    assert_eq!(messages(&paxs).len(), 2);
+}
+
+/// Leaves, restarts, is invited back, and goes on with the history there. Then once
+/// more with the conversation deleted in between.
+#[test]
+fn a_group_left_for_good_goes_on_after_an_invite_back() {
+    let instance = Instance::new();
+    let raya = instance.peer();
+    let (raya_addr, back) = (raya.address(), |saro: &str| {
+        // `add_members` finds accounts that run here, which the peer's isn't.
+        let added = raya
+            .account
+            .with_client(|c| c.add_group_participants(&raya.convo_id(), &[saro]));
+        added.unwrap().unwrap();
+    });
+    let (saro, convo) = {
+        let _running = instance.start();
+        let saro = actions::get_address();
+        let convo = create_group_conversation(&raya.account, "weekend", "").unwrap();
+        back(&saro);
+        wait_for("the invite", || conversation(&convo));
+        raya.send(&convo, "welcome");
+        wait_for("the text", || (heard(&convo) == ["welcome"]).then_some(()));
+
+        group::leave(&convo.clone().into()).unwrap();
+        group::leave(&convo.clone().into()).unwrap();
+        let left = conversation(&convo).unwrap();
+        assert!(left.left);
+        assert_eq!((&*left.own_role, &*left.invite_policy), ("", ""));
+        assert_eq!(
+            refusal(send_message(&convo.clone().into(), "one more")),
+            "you left this group"
+        );
+        (saro, convo)
+    };
+
+    let running = instance.start();
+    let handle = || ConvoHandle::from(convo.clone());
+    let is_left = conversation(&convo).unwrap();
+    assert!(is_left.left && !is_left.history_only);
+    assert_eq!(actions::get_conversation_status(&handle()), "closed");
+    assert_eq!(heard(&convo), ["welcome"]);
+    let seats = || {
+        raya.account
+            .with_client(|c| c.participants(&convo).unwrap().len())
+    };
+    wait_for("raya to hear of it", || {
+        (seats().unwrap() == 1).then_some(())
+    });
+    wait_for("only the inbox to be subscribed", || {
+        (running.subscribed.lock().unwrap().len() == 1).then_some(())
+    });
+
+    back(&saro);
+    wait_for("the way back", || {
+        conversation(&convo).filter(|c| !c.left && c.own_role == "member")
+    });
+    wait_for("the event", || {
+        raised("conversation_rejoined", &convo).then_some(())
+    });
+    wait_for("raya to have him", || (seats().unwrap() == 2).then_some(()));
+    raya.send(&convo, "again");
+    wait_for("the text", || {
+        (heard(&convo) == ["welcome", "again"]).then_some(())
+    });
+    send(&convo, "I'm back");
+    wait_for("the answer", || {
+        (raya.heard(&convo) == ["I'm back"]).then_some(())
+    });
+    assert_eq!(
+        roster(&convo),
+        roles(&[(&saro, "member"), (&raya_addr, "admin")])
+    );
+
+    group::leave(&handle()).unwrap();
+    delete_conversation(&handle()).unwrap();
+    wait_for("raya to hear of it", || {
+        (seats().unwrap() == 1).then_some(())
+    });
+    drop(running);
+    let _running = instance.start();
+    assert!(conversation(&convo).is_none(), "deleted for good");
+    back(&saro);
+    wait_for("a new conversation", || conversation(&convo));
+    assert!(messages(&convo).is_empty());
+}
+
+#[test]
+fn a_call_that_cannot_work_says_why() {
+    let instance = Instance::new();
+    let running = instance.start();
+    let saro = actions::get_address();
+    let raya = create(&running.wiring, "", false).unwrap();
+    let pax = create(&running.wiring, "", false).unwrap();
+    let convo = group_of("weekend", &[&raya]);
+    let handle = || ConvoHandle::from(convo.clone());
+
+    for (refused, why) in [
+        (
+            group::leave(&handle()),
+            "the group needs another admin first",
+        ),
+        (
+            group::set_role(&handle(), &saro, Role::Member),
+            "the group needs another admin first",
+        ),
+        (
+            group::set_role(&handle(), &pax, Role::Admin),
+            "no one named is a member of this group",
+        ),
+        (
+            group::remove_members(&handle(), &[&pax]),
+            "no one named is a member of this group",
+        ),
+        (
+            group::remove_members(&handle(), &[&saro]),
+            "you can't remove yourself from a group; leave it instead",
+        ),
+        (
+            group::leave(&"unknown".to_owned().into()),
+            "conversation not found",
+        ),
+    ] {
+        assert_eq!(refusal(refused), why);
+    }
+
+    // While one change waits, an invite or a removal can't be made.
+    group::set_metadata(&handle(), "sailing", "").unwrap();
+    for refused in [
+        group::remove_members(&handle(), &[&raya]),
+        group::add_members(&handle(), &[&pax]),
+    ] {
+        let why = refusal(refused);
+        assert!(why.contains("another change"), "{why}");
+    }
+
+    let direct = create_conversation(&primary(), &raya).unwrap();
+    let direct = || ConvoHandle::from(direct.clone());
+    for refused in [
+        group::leave(&direct()),
+        group::set_metadata(&direct(), "x", ""),
+        group::remove_members(&direct(), &[&raya]),
+    ] {
+        assert_eq!(refusal(refused), "this is not a group");
+    }
+    let listed = list_group_members(&direct());
+    assert!(!listed.is_empty() && listed.iter().all(|m| m.role.is_empty()));
+    assert!(group::parse_role("owner").is_err());
+    assert!(group::parse_invite_policy("nobody").is_err());
+}
+
+/// Of two changes at once the group takes one. An invite that lost is reported with
+/// whom it was for, and the group goes on.
+#[test]
+fn an_invite_that_lost_to_another_change_is_reported() {
+    let instance = Instance::new();
+    let running = instance.start();
+    let raya = create(&running.wiring, "", false).unwrap();
+    let convo = group_of("weekend", &[&raya]);
+    let rayas = format!("{raya}.{convo}");
+    let (as_saro, as_raya) = (
+        ConvoHandle::from(convo.clone()),
+        ConvoHandle::from(rayas.clone()),
+    );
+
+    // Which one wins is chance.
+    let lost = (0..20).find_map(|round| {
+        let guest = create(&running.wiring, "", true).unwrap();
+        wait_for("raya to be free to invite", || {
+            group::add_members(&as_raya, &[&guest]).ok()
+        });
+        group::set_metadata(&as_saro, &format!("round {round}"), "").unwrap();
+        wait_for("the invite to end", || {
+            let failed = events_of("group_change_failed", &rayas).pop();
+            let is_in = roster(&rayas).iter().any(|(member, _)| *member == guest);
+            (failed.is_some() || is_in).then_some(failed)
+        })
+        .inspect(|failed| assert_eq!(failed[2], json!(guest)))
+    });
+
+    let lost = lost.expect("an invite lost in 20 rounds");
+    assert_eq!(lost[1], "invite");
+    assert!(lost[3].as_str().unwrap().contains("invite them again"));
+    hear_each_other(&convo, &rayas, "still here");
+}
+
+/// Somebody took the role away while the change waited.
+#[test]
+fn a_change_that_cannot_be_made_any_more_is_reported() {
+    let instance = Instance::new();
+    let running = instance.start();
+    let raya = create(&running.wiring, "", false).unwrap();
+    let convo = create_group_conversation(&primary(), "weekend", "").unwrap();
+    let change = GroupChange::Role {
+        account: raya.parse().unwrap(),
+        role: Role::Admin,
+    };
+
+    group::record_change_failed(&primary(), &convo, &change, &ChangeFailure::NotAnAdmin);
+
+    assert_eq!(
+        events_of("group_change_failed", &convo),
+        [json!([convo, "role", raya, "only an admin can do that"])]
+    );
 }

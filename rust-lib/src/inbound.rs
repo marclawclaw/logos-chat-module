@@ -39,6 +39,7 @@ use crate::actions::{
 use crate::catch_up::{Feed, Live};
 use crate::delivery::{delivery_info, Sent, Subscriber, Subscribes};
 use crate::delivery_module::MessageReceivedEvent;
+use crate::group;
 use crate::module::{now_ms, with_node, with_node_mut, DeliveryStateKind};
 use crate::persistence::ConversationKind;
 use crate::privacy::Scope;
@@ -407,7 +408,22 @@ impl Consumer {
                 record_conversation_status_changed(&self.account, &convo_id, status);
             }
             Event::ConversationRejoined { convo_id } => {
+                // Invited back, the core subscribed the conversation's topic again.
+                self.subscribes.wait_answered();
                 record_conversation_rejoined(&self.account, &convo_id);
+                self.has_new_address.store(true, Ordering::SeqCst);
+            }
+            Event::ConversationDetailsChanged { convo_id }
+            | Event::GroupChangeMade { convo_id, .. } => {
+                group::record_changed(&self.account, &convo_id);
+            }
+            Event::GroupChangeFailed {
+                convo_id,
+                change,
+                reason,
+            } => group::record_change_failed(&self.account, &convo_id, &change, &reason),
+            Event::InviteLost { convo_id, accounts } => {
+                group::record_invite_lost(&self.account, &convo_id, &accounts);
             }
             Event::InboundError { message } => {
                 tracing::warn!("inbound error: {message}");

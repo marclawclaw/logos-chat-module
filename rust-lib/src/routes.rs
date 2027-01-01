@@ -194,10 +194,18 @@ impl Routes {
         Ok(())
     }
 
-    /// Route nothing to `inbox` any more, calling `unsubscribe` with each topic
-    /// no other account needs.
-    pub(crate) fn leave(&self, inbox: &Arc<Inbox>, unsubscribe: impl Fn(&str)) {
+    /// Route none of the topics `is_left` picks to `inbox` any more, calling
+    /// `unsubscribe` with each that no other account needs.
+    pub(crate) fn leave(
+        &self,
+        inbox: &Arc<Inbox>,
+        is_left: impl Fn(&str) -> bool,
+        unsubscribe: impl Fn(&str),
+    ) {
         self.lock().retain(|topic, entry| {
+            if !is_left(topic) {
+                return true;
+            }
             entry.inboxes.retain(|held| !Arc::ptr_eq(held, inbox));
             let needed = !entry.inboxes.is_empty();
             if !needed {
@@ -316,7 +324,11 @@ mod tests {
     /// Leaves, and the topics that unsubscribed.
     fn leave(routes: &Routes, inbox: &Arc<Inbox>) -> Vec<String> {
         let left = RefCell::new(Vec::new());
-        routes.leave(inbox, |topic| left.borrow_mut().push(topic.to_owned()));
+        routes.leave(
+            inbox,
+            |_| true,
+            |topic| left.borrow_mut().push(topic.to_owned()),
+        );
         let mut left = left.into_inner();
         left.sort();
         left
