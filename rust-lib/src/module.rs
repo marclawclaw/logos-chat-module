@@ -193,6 +193,8 @@ pub(crate) fn module() -> &'static ModuleHandle {
 /// for a lookup or an update. Seeded by `actions::initialize`, reset on shutdown.
 pub(crate) struct NodeState {
     pub delivery_state: DeliveryState,
+    /// The id of the private network the accounts are on, empty for none.
+    pub private_network: String,
     /// Names are public and read by address, so one cache serves every account.
     pub names: Names,
 }
@@ -201,6 +203,7 @@ impl Default for NodeState {
     fn default() -> Self {
         Self {
             delivery_state: DeliveryState::stopped(),
+            private_network: String::new(),
             names: Names::default(),
         }
     }

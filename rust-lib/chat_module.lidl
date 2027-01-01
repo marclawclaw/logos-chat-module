@@ -189,6 +189,9 @@ module phi_chat_module {
     ; config file that names no level. It reports the node and not the setting,
     ; so an app that shows a message as sent privately checks it for "required".
     anonymity: tstr
+    ; The id of the private network this module was initialised with, empty on one
+    ; of Logos' networks (see PrivateNetwork).
+    private_network: tstr
   }
   type GroupMember {
     ; The member's account address.
@@ -237,6 +240,31 @@ module phi_chat_module {
   }
 
   ; --- lifecycle ---
+  ; A network that a family or community runs for itself: its own delivery nodes
+  ; and contact directory. Nobody on another network can be reached from it, nor
+  ; reach its members. community/ has the server that runs one. What its server
+  ; writes for members has these fields under these names.
+  type PrivateNetwork {
+    ; Tells the network from others, and stays the same when its addresses change:
+    ; 1 to 64 of a-z, 0-9 and "-". Each network has accounts and conversations of
+    ; its own here, in networks/<id> in the instance directory, so nothing of one
+    ; shows on another: an address is never published on two, and a network's
+    ; nodes are never asked for another's conversations. They are there again when
+    ; init is called with that network once more.
+    id: tstr
+    ; The delivery cluster, 1 to 65535. Nodes of another one are not talked to.
+    cluster_id: int
+    ; How many shards the cluster has: the same for every node in it.
+    shards: int
+    ; The multiaddrs of the nodes to join through, each with its peer id. The
+    ; delivery node looks for no others.
+    entry_nodes: [tstr]
+    ; The multiaddr of the node that keeps messages for who is away.
+    store_node: tstr
+    ; The URL of the contact directory, http or https. It can hold a secret, so it
+    ; is never logged.
+    directory: tstr
+  }
   type ChatConfig {
     ; The delivery network to create delivery_module's node on. A node that
     ; already exists keeps its own, which Status.delivery_adopted reports. Empty
@@ -244,6 +272,17 @@ module phi_chat_module {
     ; LOGOS_CHAT_DELIVERY_CONFIG_PATH, a JSON file whose object is passed to
     ; delivery_module's createNode instead.
     ? delivery_preset: tstr
+    ; Join this network instead of one of Logos'. init fails when delivery_preset
+    ; is given too, or anonymity other than "off", because such a network has no
+    ; mix nodes. LOGOS_CHAT_DELIVERY_CONFIG_PATH and
+    ; LOGOS_CHAT_CONTACT_REGISTRY_URL are ignored then.
+    ;
+    ; Nothing is sent through a delivery node that isn't known to be on this
+    ; network. One that exists already, made for another network or by another
+    ; module, puts delivery_state in "error" until delivery_module restarts, and so
+    ; does this module's own node for a private network when one of Logos' is asked
+    ; for next.
+    ? private_network: PrivateNetwork
     ; How much of the chat core's own account of a run to log:
     ; "error" | "warn" | "info" | "debug" | "trace". Absent or unrecognised
     ; means "info". Read once, at init: a later init leaves it as it was.
@@ -307,7 +346,8 @@ module phi_chat_module {
   ; call shutdown() first to reconfigure. The one exception is a delivery that
   ; failed before its node started: the call then starts delivery again, on its
   ; own delivery_preset. The delivery node outlives shutdown(), so a new
-  ; delivery_preset does not reach it.
+  ; delivery_preset does not reach it. Where the one config names a private
+  ; network and the other another one or none, the call fails instead.
   ;
   ; Every account create_account made starts too, unless it is temporary, and is
   ; running when this returns. One that fails to start fails neither this call
