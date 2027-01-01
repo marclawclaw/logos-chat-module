@@ -26,7 +26,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crossbeam_channel::Receiver;
-use logos_generic_chat::{ConversationClass, DeliveryInfo, Event};
+use logos_generic_chat::{ConversationClass, Event};
 use logos_rust_sdk::{EventData, EventSubscription};
 
 use crate::accounts::ChatAccount;
@@ -40,6 +40,7 @@ use crate::delivery_module::MessageReceivedEvent;
 use crate::module::{with_node, with_node_mut, DeliveryStateKind};
 use crate::persistence::ConversationKind;
 use crate::privacy::Scope;
+use crate::reports::Outcome;
 use crate::routes::Routes;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -110,10 +111,9 @@ fn run_bridge(
     let mut propagated = Some(sends.propagated);
     let mut failed = Some(sends.failed);
     let mut outcomes = SendOutcomes::default();
-    let report = |settled: Option<Settled<Sent>>| {
-        if let Some(Settled { sent, outcome }) = settled {
-            let _scope = sent.scope.enter();
-            sent.report(outcome.delivery_info());
+    let report = |settled: Option<(Sent, Outcome)>| {
+        if let Some((sent, outcome)) = settled {
+            sent.settle(outcome);
         }
     };
     while !stop.load(Ordering::Relaxed) {
@@ -212,30 +212,21 @@ const UNCLAIMED_OUTCOMES: usize = 2 * 50;
 
 /// What delivery_module reported for a send.
 enum SendOutcome {
-    /// It reached the network under this message hash.
-    Propagated(String),
+    /// It reached the network.
+    Propagated,
     /// delivery_module gave up on it before it propagated, for this reason. A
     /// mixed send can fail after its exit published it.
     Failed(String),
 }
 
 impl SendOutcome {
-    /// What the client learns of its send: the id it reached the network under.
-    fn delivery_info(self) -> Option<DeliveryInfo> {
+    /// What became of the send of `message_hash`.
+    fn outcome(self, message_hash: &str) -> Outcome {
         match self {
-            SendOutcome::Propagated(message_hash) => delivery_info(&message_hash),
-            SendOutcome::Failed(reason) => {
-                tracing::warn!("delivery_module failed a send: {reason}");
-                None
-            }
+            SendOutcome::Propagated => Ok(delivery_info(message_hash)),
+            SendOutcome::Failed(reason) => Err(reason),
         }
     }
-}
-
-/// A send of this module and what became of it.
-struct Settled<S> {
-    sent: S,
-    outcome: SendOutcome,
 }
 
 /// Matches delivery_module's send outcomes to this module's sends, by message
@@ -258,8 +249,8 @@ impl<S> Default for SendOutcomes<S> {
 
 impl<S> SendOutcomes<S> {
     /// Record a send delivery_module accepted from this module as
-    /// `message_hash`. Returns it settled when its outcome has already arrived.
-    fn accepted(&mut self, message_hash: String, sent: S) -> Option<Settled<S>> {
+    /// `message_hash`. Returns it with its outcome when that has already arrived.
+    fn accepted(&mut self, message_hash: String, sent: S) -> Option<(S, Outcome)> {
         let Some(at) = self
             .unclaimed
             .iter()
@@ -269,30 +260,29 @@ impl<S> SendOutcomes<S> {
             return None;
         };
         let (_, outcome) = self.unclaimed.remove(at)?;
-        Some(Settled { sent, outcome })
+        Some((sent, outcome.outcome(&message_hash)))
     }
 
-    /// Record a message that reached the network. Returns this module's send,
-    /// settled.
-    fn propagated(&mut self, message_hash: String) -> Option<Settled<S>> {
-        let outcome = SendOutcome::Propagated(message_hash.clone());
-        self.settle(message_hash, outcome)
+    /// Record a message that reached the network. Returns this module's send with
+    /// its outcome.
+    fn propagated(&mut self, message_hash: String) -> Option<(S, Outcome)> {
+        self.settle(message_hash, SendOutcome::Propagated)
     }
 
     /// Record a failed message. Returns this module's send, settled, if it had
     /// not propagated. delivery_module also fails a message that did, as
     /// `NotStored` once no store node confirms it, which by then is no longer
     /// pending.
-    fn failed(&mut self, message_hash: String, reason: String) -> Option<Settled<S>> {
+    fn failed(&mut self, message_hash: String, reason: String) -> Option<(S, Outcome)> {
         self.settle(message_hash, SendOutcome::Failed(reason))
     }
 
-    fn settle(&mut self, message_hash: String, outcome: SendOutcome) -> Option<Settled<S>> {
+    fn settle(&mut self, message_hash: String, outcome: SendOutcome) -> Option<(S, Outcome)> {
         let Some(sent) = self.pending.remove(&message_hash) else {
             self.hold(message_hash, outcome);
             return None;
         };
-        Some(Settled { sent, outcome })
+        Some((sent, outcome.outcome(&message_hash)))
     }
 
     fn hold(&mut self, message_hash: String, outcome: SendOutcome) {
@@ -416,6 +406,8 @@ pub(crate) fn map_connection_status(status: &str) -> DeliveryStateKind {
 
 #[cfg(test)]
 mod tests {
+    use logos_generic_chat::DeliveryInfo;
+
     use super::*;
 
     use logos_generic_chat::{DeliveryMsgId, PublishReceipt};
@@ -459,9 +451,9 @@ mod tests {
         }
     }
 
-    /// The send that settled, and the delivery id its client learns.
-    fn names<S>(settled: Option<Settled<S>>) -> Option<(S, Option<DeliveryInfo>)> {
-        settled.map(|s| (s.sent, s.outcome.delivery_info()))
+    /// A settled send, and the delivery id its client learns.
+    fn names<S>(settled: Option<(S, Outcome)>) -> Option<(S, Option<DeliveryInfo>)> {
+        settled.map(|(sent, outcome)| (sent, outcome.ok().flatten()))
     }
 
     #[test]

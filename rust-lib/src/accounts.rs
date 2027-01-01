@@ -26,6 +26,7 @@ use crate::delivery_module::MessageReceivedEvent;
 use crate::module::Client;
 use crate::persistence::{self, AppState};
 use crate::privacy::{Entered, Presence, Scope};
+use crate::reports::Reports;
 use crate::routes::{Inbox, Routes};
 use crate::AccountInfo;
 
@@ -334,7 +335,7 @@ impl Wiring {
             subscribe_tx: self.subscribe_tx.clone(),
             inbox: Inbox::new(inbound_tx, scope),
             accepted_tx: self.accepted_tx.clone(),
-            reports_tx,
+            reports: Reports::new(reports_tx, scope),
             fetched_tx: self.fetched_tx.clone(),
             sends: Arc::<AtomicU64>::default(),
         };

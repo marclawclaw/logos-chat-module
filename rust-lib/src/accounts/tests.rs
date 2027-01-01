@@ -19,7 +19,9 @@ use crate::actions::{
     create_conversation, delete_conversation, get_messages, get_typed_messages, list_conversations,
     send_message, send_typed_message, set_conversation_nickname, set_display_name,
 };
+use crate::anonymity::{self, Anonymity};
 use crate::delivery::{delivery_info, Answer};
+use crate::mix_parts;
 use crate::{Conversation, Message, TypedContent};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -148,23 +150,29 @@ impl Registry {
 
 // ── A node ───────────────────────────────────────────────────────────────────
 
-/// Accepts what it is sent. Like delivery_module's, it reports nothing of it
+/// Accepts what it is sent, unless it is `refusing`. Like delivery_module's, it reports nothing of it
 /// back, and no other node is there to hear it.
 #[derive(Debug)]
 struct LoneNode {
     subscribed: Arc<Mutex<BTreeSet<String>>>,
+    refusing: Arc<AtomicBool>,
     calls: Sender<(Call, Answer)>,
 }
 
 #[derive(Debug)]
 enum Call {
     Send,
+    RefusedSend,
     Other,
 }
 
 impl Node for LoneNode {
     fn send(&self, _: &str, _: &[u8], answer: Answer) {
-        let _ = self.calls.send((Call::Send, answer));
+        let call = match self.refusing.load(Ordering::SeqCst) {
+            true => Call::RefusedSend,
+            false => Call::Send,
+        };
+        let _ = self.calls.send((call, answer));
     }
 
     fn subscribe(&self, topic: &str, answer: Answer) {
@@ -190,13 +198,16 @@ fn carry(calls: Receiver<(Call, Answer)>, ends: BridgeEnds, stop: Arc<AtomicBool
             subscriber.send_if_needed(&topic);
         }
         while let Ok((hash, sent)) = ends.accepted_rx.try_recv() {
-            sent.report(delivery_info(&hash));
+            sent.settle(Ok(delivery_info(&hash)));
         }
         match calls.recv_timeout(Duration::from_millis(5)) {
             Ok((Call::Other, answer)) => answer(succeeded(Value::Bool(true))),
             Ok((Call::Send, answer)) => {
                 sent += 1;
                 answer(succeeded(Value::String(format!("0x{sent:08x}"))));
+            }
+            Ok((Call::RefusedSend, answer)) => {
+                answer(Ok(json!({ "success": false, "error": "no route" })));
             }
             Err(_) => {}
         }
@@ -210,6 +221,7 @@ fn carry(calls: Receiver<(Call, Answer)>, ends: BridgeEnds, stop: Arc<AtomicBool
 struct Running {
     wiring: Wiring,
     subscribed: Arc<Mutex<BTreeSet<String>>>,
+    refusing: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     carrier: Option<JoinHandle<()>>,
 }
@@ -218,8 +230,10 @@ impl Running {
     fn start(dir: &Path, registry_url: &str) -> Self {
         let (calls_tx, calls_rx) = crossbeam_channel::unbounded();
         let subscribed = Arc::new(Mutex::new(BTreeSet::new()));
+        let refusing = Arc::new(AtomicBool::new(false));
         let node = Arc::new(LoneNode {
             subscribed: subscribed.clone(),
+            refusing: refusing.clone(),
             calls: calls_tx,
         });
         let (wiring, ends) = Wiring::new(dir.to_owned(), registry_url.to_owned(), node);
@@ -236,6 +250,7 @@ impl Running {
         Self {
             wiring,
             subscribed,
+            refusing,
             stop,
             carrier: Some(carrier),
         }
@@ -531,6 +546,49 @@ fn typed_messages_go_between_a_kept_and_a_temporary_account() {
         assert_eq!(received.payload_base64, "/wA=");
         assert!(raised("typed_message_received", to));
     }
+}
+
+#[test]
+fn a_failed_send_is_reported_to_the_account_that_sent_it() {
+    let instance = Instance::new();
+    let running = instance.start();
+    let saro = actions::get_address();
+    let raya = create(&running.wiring, "", false).unwrap();
+    let (saros, rayas) = talk(&saro, &raya);
+
+    running.refusing.store(true, Ordering::SeqCst);
+    send(&rayas, "lost");
+
+    wait_for("the failure", || {
+        raised("message_failed", &rayas).then_some(())
+    });
+    assert!(!raised("message_failed", &saros));
+}
+
+#[test]
+fn what_goes_out_in_parts_arrives_whole() {
+    /// Leaves the level as other tests expect it.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            anonymity::ask(None);
+        }
+    }
+    let instance = Instance::new();
+    let running = instance.start();
+    let saro = actions::get_address();
+    let raya = create(&running.wiring, "", true).unwrap();
+    let _reset = Reset;
+    anonymity::ask(Some(Anonymity::Required));
+    anonymity::node_runs_at(Some(Anonymity::Required)).unwrap();
+
+    let (saros, rayas) = talk(&saro, &raya);
+    let large = "x".repeat(3 * mix_parts::MAX_MESSAGE);
+    send(&saros, &large);
+
+    wait_for("the large message", || {
+        messages(&rayas).into_iter().find(|m| m.content == large)
+    });
 }
 
 #[test]

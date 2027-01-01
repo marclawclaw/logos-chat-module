@@ -17,6 +17,7 @@ use crossbeam_channel::Sender;
 use logos_generic_chat::InboundPayload;
 
 use crate::delivery_module::MessageReceivedEvent;
+use crate::mix_parts::Joiner;
 use crate::privacy::Scope;
 
 /// One account's side of the routes.
@@ -24,26 +25,34 @@ use crate::privacy::Scope;
 pub(crate) struct Inbox {
     /// The client's inbound channel.
     tx: Sender<InboundPayload>,
-    /// What went into `tx`. Per account, since one can fetch from Store what
+    /// What came for it. Per account, since one can fetch from Store what
     /// another already received live.
-    seen: Mutex<SeenMessages>,
+    arrived: Mutex<Arrived>,
     scope: Scope,
+}
+
+#[derive(Debug, Default)]
+struct Arrived {
+    seen: SeenMessages,
+    /// The payloads some of whose parts are still to come.
+    joiner: Joiner,
 }
 
 impl Inbox {
     pub(crate) fn new(tx: Sender<InboundPayload>, scope: Scope) -> Arc<Self> {
         Arc::new(Self {
             tx,
-            seen: Mutex::default(),
+            arrived: Mutex::default(),
             scope,
         })
     }
 
-    /// Push a message's payload to the client's inbound channel, once per hash.
+    /// Push a message's payload to the client's inbound channel, once per hash. One
+    /// that comes in parts is pushed with its last part.
     fn take(&self, msg: &MessageReceivedEvent) {
         let _scope = self.scope.enter();
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if !seen.first_sighting(&msg.message_hash) {
+        let mut arrived = self.arrived.lock().unwrap_or_else(|e| e.into_inner());
+        if !arrived.seen.first_sighting(&msg.message_hash) {
             tracing::debug!(
                 "inbound: dropped a repeat of {} ({})",
                 msg.message_hash,
@@ -51,12 +60,15 @@ impl Inbox {
             );
             return;
         }
-        // The receiver is the client's worker; if it has gone away the client is being
-        // dropped and its routes are about to go, so a failed send is benign.
-        let _ = self.tx.send(InboundPayload {
+        let payload = arrived.joiner.take(InboundPayload {
             data: msg.payload.clone(),
             delivery_info: crate::delivery::delivery_info(&msg.message_hash),
         });
+        // The receiver is the client's worker; if it has gone away the client is being
+        // dropped and its routes are about to go, so a failed send is benign.
+        if let Some(payload) = payload {
+            let _ = self.tx.send(payload);
+        }
     }
 }
 

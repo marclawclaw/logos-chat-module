@@ -19,6 +19,8 @@ The aim is to stay compatible with the original. A change that the people you ch
 | `get_messages` gives received messages their `message_id` too | Nothing |
 | Text that arrives in libchat's `message-types` envelope, as `chat-cli` sends it, is read, though not which message it replies to. Text still goes out without one | Nothing |
 | **Typed messages**, such as images: `send_typed_message`, `get_typed_messages` and `typed_message_received` | **They see a line of garbled text for each typed message we send.** `chat-cli` shows its fallback line instead. The format is libchat's own, unchanged |
+| Several accounts side by side, and temporary ones: `create_account` and the calls beside it | Nothing: each is an account like any other |
+| **Hiding where messages come from**: `anonymity` in `init`'s config, off unless asked for. At `"required"`, a payload over 2,600 bytes goes out in parts that only this fork puts together | Short messages arrive as ever. **With someone who has it at `"required"`, they can't start a chat or receive a long message**: they don't see what came in parts |
 | **Groups.** Not a change of ours: libchat changed its group protocol after the original's 0.4.1, and this fork follows libchat's development version | **Groups don't work with release 0.4.1.** Its people join a group made here, but neither side gets the other's messages, and ours can't join a group made there. Direct chats work |
 
 A Rust [Logos Module](https://github.com/logos-co/logos-liblogos) that wraps
@@ -92,7 +94,8 @@ against an RLN-optional test build of `delivery_module`.
 Load `phi_chat_module` via `logoscore` or Basecamp.
 
 Bring-up is `init(config)`, taking a `ChatConfig` record whose every field is
-optional: `delivery_preset` (empty or absent → `logos.test`) and `log_level`.
+optional: `delivery_preset` (empty or absent → `logos.test`), `log_level` and
+`anonymity`.
 What it does, and how you learn the module is ready, is on
 [`init`](https://github.com/marclawclaw/logos-chat-module/blob/master/rust-lib/chat_module.lidl)
 in the API reference.
@@ -106,7 +109,7 @@ delivery node. One that is kept lives in `accounts/<address>` in the instance
 directory and starts with every `init`. A temporary one is held in memory and
 gone after `remove_account` or `shutdown`. What keeps them apart, and what still
 links them, is on
-[`create_account`](https://logos-co.github.io/logos-chat-module/latest/pages/api_reference.html#create_account).
+[`create_account`](https://github.com/marclawclaw/logos-chat-module/blob/master/rust-lib/chat_module.lidl).
 
 A generated client passes the record itself. From the CLI, prefix the record's
 JSON with `json:` so `logoscore call` sends it as an object:
@@ -115,12 +118,18 @@ JSON with `json:` so `logoscore call` sends it as an object:
 logoscore call phi_chat_module init 'json:{"delivery_preset":"logos.test","log_level":"debug"}'
 ```
 
+With `"anonymity":"required"` the module sends only through the delivery
+network's mix, which hides the network address a message came from, and a
+message that finds no route there fails instead of going out openly. What that
+covers, what it doesn't and what it costs is on `init`'s page too.
+`status().anonymity` reports what the delivery node really does.
+
 Two environment variables, read at `init` from the environment the module
 process inherits from its host, point the module at other infrastructure:
 
 | Variable | Effect |
 |---|---|
-| `LOGOS_CHAT_DELIVERY_CONFIG_PATH` | Path to a JSON file whose object is passed to `delivery_module`'s `createNode` as is, instead of the config built from `delivery_preset`. An unreadable file or one that is not a JSON object puts delivery in the `error` state. |
+| `LOGOS_CHAT_DELIVERY_CONFIG_PATH` | Path to a JSON file whose object is passed to `delivery_module`'s `createNode` as is, instead of the config built from `delivery_preset`. An unreadable file or one that is not a JSON object puts delivery in the `error` state. Its `messagingOverrides.anonymityLevel` decides how messages are sent; with `"anonymity":"required"` and a file that doesn't say `"Required"`, delivery goes to `error` and nothing is sent. |
 | `LOGOS_CHAT_CONTACT_REGISTRY_URL` | Contact registry to publish to and resolve accounts from, instead of `https://devnet.chat-kc.logos.co`. |
 
 For example, to join your own delivery nodes:
@@ -183,6 +192,23 @@ docker compose -f doctests/fleet/docker-compose.yml down
 `tests/interop/run.py` runs this fork and Logos' released `chat_module` side by side, on a network that only they are
 in, and checks that text, groups and typed messages work between them as the table above says. Run it after a change to
 the protocol or to the version of libchat.
+
+## Mix test
+
+[`tests/mix/run.py`](tests/mix/run.py) starts a delivery network with five mix
+nodes on this machine, and two daemons that chat over it with
+`"anonymity":"required"`. It checks that messages arrive, that each left
+through the mix, and that with the mix nodes stopped a message is not sent and
+is reported. It needs Linux, Python and `logosctl`, no docker and no network:
+
+```bash
+for p in lgx delivery_module-lgx rln_module-lgx rln_lez_module-lgx membership_allocation_client_module-lgx; do
+  nix build ".#$p" -o "result-$p"
+done
+LOGOSCTL=$(command -v logosctl) CHAT=result-lgx DELIVERY=result-delivery_module-lgx \
+  RLN=result-rln_module-lgx RLN_LEZ=result-rln_lez_module-lgx \
+  ALLOCATION=result-membership_allocation_client_module-lgx python3 tests/mix/run.py
+```
 
 ## Documentation
 
