@@ -410,8 +410,9 @@ module phi_chat_module {
   ; reads those, as every account of this module says of itself, and a DirectV1
   ; one, which every chat app reads, otherwise. The peer's app confirms each
   ; message of a DirectV2 conversation by itself, so its status becomes
-  ; "delivered". In a DirectV1 conversation a message stays "sent" until the peer
-  ; writes back.
+  ; "delivered": at once when the peer writes back, and otherwise after half a
+  ; minute to a few minutes. In a DirectV1 conversation a message stays "sent"
+  ; until the peer writes back.
   ;
   ; The invite is sent again every 30 seconds while this module runs, until the
   ; network takes it.

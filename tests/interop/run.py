@@ -184,7 +184,8 @@ def check_status(ana, ben, lou, noa):
     chat = direct(ana, ben)
     ana.call("send_message", chat, "delivered?")
     started = time.time()
-    until("ben's app didn't confirm the message", 90, lambda: ana.status(chat, "delivered?") == "delivered")
+    # libchat confirms after 30 to 45 quiet seconds, when ben's timer runs out before ana's does.
+    until("ben's app didn't confirm the message", 300, lambda: ana.status(chat, "delivered?") == "delivered")
     took = time.time() - started
     if (to := ana.message(chat, "delivered?")["delivered_to"]) != [ben.address]:
         raise Failed(f"delivered to {to}, not ben")
