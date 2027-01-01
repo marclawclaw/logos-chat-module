@@ -50,6 +50,37 @@
             delivery_module = logos-delivery-module;
           } // inputs;
         };
+
+      # A server for a chat network of one's own (see community/README.md): the
+      # binary, with the node it runs, from the logos-delivery that
+      # delivery_module pins. Linux only.
+      communitySystems = [ "aarch64-linux" "x86_64-linux" ];
+      communityServer = system:
+        let
+          pkgs = import nixpkgs {
+            inherit system;
+            overlays = [ (import logos-module-builder.inputs.rust-overlay) ];
+          };
+          # The toolchain that the module is built with.
+          rust = pkgs.rust-bin.stable.${(nixpkgs.lib.importJSON ./metadata.json).nix.rust.toolchain}.minimal;
+          node = logos-delivery-module.inputs.logos-delivery.packages.${system}.logosdeliverynode;
+        in
+        (pkgs.makeRustPlatform { cargo = rust; rustc = rust; }).buildRustPackage {
+          pname = "phi-community-server";
+          version = (builtins.fromTOML (builtins.readFile ./community/Cargo.toml)).package.version;
+          src = ./community;
+          cargoLock = {
+            lockFile = ./community/Cargo.lock;
+            allowBuiltinFetchGit = true;
+          };
+          # CI runs the tests. Who runs a server builds it.
+          doCheck = false;
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          postInstall = ''
+            wrapProgram $out/bin/phi-community-server --prefix PATH : ${node}/bin
+          '';
+          meta.mainProgram = "phi-community-server";
+        };
     in
     {
       packages = forAllTargets (system:
@@ -74,6 +105,9 @@
           # along with the DLL closure it shares with the shipped one.
           "delivery_module-default" = logos-delivery-module.packages.${system}.default;
           "delivery_module-install-portable-rln-optional" = logos-delivery-module.packages.${system}.install-portable-rln-optional;
+        }
+        // nixpkgs.lib.optionalAttrs (builtins.elem system communitySystems) {
+          community-server = communityServer system;
         });
 
       # `nix run .#generate` materialises the two gitignored inputs `rust-lib/`
@@ -109,6 +143,11 @@
           generate = {
             type = "app";
             program = "${generate}/bin/chat-module-generate";
+          };
+        } // nixpkgs.lib.optionalAttrs (builtins.elem system communitySystems) {
+          community-server = {
+            type = "app";
+            program = nixpkgs.lib.getExe (communityServer system);
           };
         });
 
