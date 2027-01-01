@@ -14,8 +14,8 @@ intro: |
   daemons (Alice and Bob), each loading `phi_chat_module` and its runtime dependency
   `delivery_module`, and drives them through the `logosctl call` CLI: `init`,
   `get_address`, `set_display_name` / `get_display_name`, `create_conversation`,
-  `send_message`, and reading the thread back with `list_conversations` /
-  `get_messages`.
+  `send_message`, `send_typed_message`, and reading the thread back with
+  `list_conversations` / `get_messages` / `get_typed_messages`.
 
   `logosctl call` is request/response, so it never receives the module's push
   events; instead each side **polls** its own persisted state (`status`,
@@ -389,6 +389,36 @@ sections:
         post_text: |
           The same path in reverse: a real bidirectional, end-to-end-encrypted
           round-trip between two independent headless `phi_chat_module` instances.
+      - title: "Alice sends an image"
+        run: |
+          cid=$(cat alice-convo.txt)
+          ./logos/bin/logosctl --config-dir alice call phi_chat_module send_typed_message "$cid" \
+            'json:{"content_type":"image/png","payload_base64":"iVBORw0KGgo=","fallback":"sent an image"}'
+        code_block: |
+          logosctl --config-dir alice call phi_chat_module send_typed_message "$ALICE_CONVO" \
+            'json:{"content_type":"image/png","payload_base64":"iVBORw0KGgo=","fallback":"sent an image"}'
+        expect_contains:
+          - '"status":"ok"'
+        post_text: |
+          Content that isn't text goes out with its type. Logos' own `chat_module`
+          doesn't know such messages, and shows its user a line of garbled text.
+      - title: "Bob receives it apart from the text"
+        run: |
+          cid=$(cat bob-convo.txt)
+          for i in $(seq 1 50); do
+            msgs=$(./logos/bin/logosctl --config-dir bob call phi_chat_module get_typed_messages "$cid" 0 2>/dev/null || true)
+            case "$msgs" in *'"payload_base64":"iVBORw0KGgo="'*) echo "BOB_GOT_IMAGE"; exit 0;; esac
+            sleep 3
+          done
+          echo "bob never received alice's image" >&2
+          exit 1
+        code_block: |
+          logosctl --config-dir bob call phi_chat_module get_typed_messages "$BOB_CONVO" 0
+        expect_contains:
+          - "BOB_GOT_IMAGE"
+        post_text: |
+          `get_messages` leaves typed messages out. The last argument is the `seq`
+          to read on from: 0 for the first page, then the last one's `seq`.
 
   - title: "Alice restarts"
     step: true

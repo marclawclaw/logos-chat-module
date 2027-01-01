@@ -19,6 +19,7 @@ The aim is to stay compatible with the original. A change that the people you ch
 | `get_messages` gives received messages their `message_id` too | Nothing |
 | Text that arrives in libchat's `message-types` envelope, as `chat-cli` sends it, is read, though not which message it replies to. Text still goes out without one | Nothing |
 | **Typed messages**, such as images: `send_typed_message`, `get_typed_messages` and `typed_message_received` | **They see a line of garbled text for each typed message we send.** `chat-cli` shows its fallback line instead. The format is libchat's own, unchanged |
+| **Groups.** Not a change of ours: libchat changed its group protocol after the original's 0.4.1, and this fork follows libchat's development version | **Groups don't work with release 0.4.1.** Its people join a group made here, but neither side gets the other's messages, and ours can't join a group made there. Direct chats work |
 
 A Rust [Logos Module](https://github.com/logos-co/logos-liblogos) that wraps
 [libchat](https://github.com/logos-messaging/logos-chat) and exposes
@@ -169,6 +170,12 @@ LOGOS_CHAT_DELIVERY_CONFIG_PATH=$PWD/doctests/fleet/delivery.json \
   nix run github:logos-co/logos-doctest -- run doctests/chat-module-exchange.test.yaml
 docker compose -f doctests/fleet/docker-compose.yml down
 ```
+
+## Checking against the original
+
+`tests/interop/run.py` runs this fork and Logos' released `chat_module` side by side, on a network that only they are
+in, and checks that text, groups and typed messages work between them as the table above says. Run it after a change to
+the protocol or to the version of libchat.
 
 ## Documentation
 
