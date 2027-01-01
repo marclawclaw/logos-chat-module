@@ -33,18 +33,22 @@
 //! protected. Passphrase UX is planned.
 
 mod actions;
+mod anonymity;
 mod delivery;
 mod display_name;
 mod inbound;
 mod logging;
+mod mix_parts;
 mod module;
 mod names;
 mod panic_hook;
 mod persistence;
+mod reports;
 mod status;
 
 use serde_json::Value;
 
+use anonymity::Anonymity;
 use module::{module, InstallOutcome};
 
 // The module-impl C ABI scaffold generated from chat_module.lidl: the
@@ -83,21 +87,23 @@ impl ChatModule for ChatModuleImpl {
             "" => "logos.test",
             named => named,
         };
+        let anonymity = Anonymity::from_config(config.anonymity.as_deref())
+            .inspect_err(|e| tracing::error!("init: {e}"))?;
 
-        match module().install_with(actions::initialize) {
+        match module().install_with(|| actions::initialize(anonymity)) {
             Err(_) => Err(ERR_LOCK_POISONED.to_string()),
             Ok(Ok(InstallOutcome::Installed)) => {
                 tracing::info!("init: state installed, bootstrapping delivery");
                 // State is installed and the module lock is released; only now
                 // bootstrap delivery, so its async completion callbacks acquire
                 // a free lock instead of re-entering the one init holds.
-                actions::start_delivery_bootstrap(preset);
+                actions::start_delivery_bootstrap(preset, anonymity);
                 Ok(Value::Null)
             }
             Ok(Ok(InstallOutcome::AlreadyInstalled)) => {
                 if actions::claim_delivery_retry() {
                     tracing::info!("init: delivery never started, bootstrapping it again");
-                    actions::start_delivery_bootstrap(preset);
+                    actions::start_delivery_bootstrap(preset, anonymity);
                 } else {
                     tracing::warn!(
                         "init: already initialised; any new arguments are ignored, \

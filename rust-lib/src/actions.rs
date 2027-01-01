@@ -25,8 +25,11 @@ use logos_generic_chat::{
 };
 use message_store::Direction;
 
+use crate::anonymity::{self, Anonymity};
 use crate::delivery::{delivery_outcome, SdkDelivery, SdkPublisher, Subscribes};
 use crate::display_name::DisplayNameError;
+use crate::mix_parts;
+use crate::reports::{published_by, Reports};
 use crate::status;
 use crate::{Conversation, GroupMember, Message, Status};
 
@@ -73,6 +76,8 @@ pub(crate) enum CoreError {
     DisplayName(#[from] DisplayNameError),
     #[error("publishing the account's log failed: {0}")]
     Account(#[from] AccountError),
+    #[error("{0}")]
+    NotSent(String),
 }
 
 /// Failure modes for [`initialize`].
@@ -92,7 +97,10 @@ const PREVIEW_MAX_CHARS: usize = 160;
 
 // ── Lifecycle ────────────────────────────────────────────────────────────────
 
-pub(crate) fn initialize() -> Result<ModuleState, InitError> {
+/// `anonymity` is the level the caller asked for, taken before the client is
+/// built and can publish.
+pub(crate) fn initialize(anonymity: Option<Anonymity>) -> Result<ModuleState, InitError> {
+    anonymity::ask(anonymity);
     // A host that never set a persistence base path still stamps a context, with
     // the path left empty, so emptiness is the "host not configured" signal.
     let persistence_path = crate::context()
@@ -138,6 +146,7 @@ pub(crate) fn initialize() -> Result<ModuleState, InitError> {
     let (accepted_tx, accepted_rx) = crossbeam_channel::unbounded();
     let (reports_tx, reports_rx) = crossbeam_channel::unbounded();
     let (fetched_tx, fetched_rx) = crossbeam_channel::unbounded();
+    let reports = Reports::new(reports_tx);
 
     // Do the fallible *local* setup (store open, client build) before touching
     // delivery_module. The node's lifecycle is irreversible — createNode rejects
@@ -165,7 +174,7 @@ pub(crate) fn initialize() -> Result<ModuleState, InitError> {
             subscribe_tx,
             subscribes.clone(),
             accepted_tx,
-            reports_tx.clone(),
+            reports.clone(),
             fetched_tx,
         ),
     );
@@ -228,7 +237,7 @@ pub(crate) fn initialize() -> Result<ModuleState, InitError> {
         failed: dm
             .on_message_error()
             .map_err(|e| InitError::Delivery(format!("subscribe(messageError) failed: {e}")))?,
-        reports: reports_tx,
+        reports: reports.clone(),
     };
     let conn_sub = match dm.on_connection_state_changed() {
         Ok(sub) => Some(sub),
@@ -275,6 +284,7 @@ pub(crate) fn initialize() -> Result<ModuleState, InitError> {
         inbound_thread: Some(inbound_thread),
         event_thread: Some(event_thread),
         subscribes,
+        reports,
         names_thread: Some(names_thread),
     })
 }
@@ -375,15 +385,30 @@ fn registry_url(override_url: Option<String>) -> String {
     override_url.unwrap_or_else(|| DEFAULT_REGISTRY_URL.to_owned())
 }
 
-/// The `createNode` config and a label naming its source, for logs and for
-/// telling this module's own node from an adopted one.
+/// What `createNode` is called with.
+#[derive(Debug)]
+struct NodeConfig {
+    json: String,
+    /// Names where the config came from, for logs and for telling this module's
+    /// own node from an adopted one.
+    source: String,
+    /// The anonymity level a node created from it runs at, where that is known.
+    anonymity: Option<Anonymity>,
+}
+
+/// The `createNode` config.
 ///
 /// With `config_path`, the file's contents must parse as a JSON object and are
-/// used verbatim; otherwise the config is the layered shape for `preset`.
+/// used verbatim; otherwise the config is the layered shape for `preset`, with
+/// the anonymity level `asked`, or the preset's own.
 ///
 /// # Errors
 /// When the file cannot be read, or does not hold a JSON object.
-fn delivery_config(preset: &str, config_path: Option<&str>) -> Result<(String, String), String> {
+fn delivery_config(
+    preset: &str,
+    asked: Option<Anonymity>,
+    config_path: Option<&str>,
+) -> Result<NodeConfig, String> {
     let Some(path) = config_path else {
         // The layered app-developer shape from delivery_module's docs. Only
         // wrapper keys may sit at the top level: any bare key (a top-level
@@ -391,12 +416,22 @@ fn delivery_config(preset: &str, config_path: Option<&str>) -> Result<(String, S
         // whose port defaults are fixed values — the layered path defaults
         // every unpinned listening port to 0 (OS-assigned), which is what keeps
         // instances sharing a host apart.
-        let config = serde_json::json!({
+        let mut config = serde_json::json!({
             "mode": "Core",
             "preset": preset,
             "messagingOverrides": { "logLevel": "ERROR" },
         });
-        return Ok((config.to_string(), format!("preset {preset}")));
+        // Stated even where it is the preset's own, so a delivery_module with
+        // another default can't make `Status.anonymity` untrue.
+        let anonymity = asked.or_else(|| Anonymity::preset_default(preset));
+        if let Some(level) = anonymity {
+            config["messagingOverrides"]["anonymityLevel"] = level.delivery_name().into();
+        }
+        return Ok(NodeConfig {
+            json: config.to_string(),
+            source: format!("preset {preset}"),
+            anonymity,
+        });
     };
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("{DELIVERY_CONFIG_PATH_ENV}: cannot read {path}: {e}"))?;
@@ -407,17 +442,27 @@ fn delivery_config(preset: &str, config_path: Option<&str>) -> Result<(String, S
             "{DELIVERY_CONFIG_PATH_ENV}: {path} must hold a JSON object"
         ));
     }
-    Ok((config.to_string(), format!("config file {path}")))
+    Ok(NodeConfig {
+        json: config.to_string(),
+        source: format!("config file {path}"),
+        anonymity: Anonymity::stated_in(&config),
+    })
 }
 
-/// The config source (see [`delivery_config`]) this process last created
-/// delivery_module's node from. This module never stops the node, so an init
-/// after `shutdown` is refused by the node an earlier init created: this
-/// module's own, not an adopted one.
-static OWN_NODE_SOURCE: Mutex<Option<String>> = Mutex::new(None);
+/// The node this process last created in delivery_module. This module never
+/// stops the node, so an init after `shutdown` is refused by the node an
+/// earlier init created: this module's own, not an adopted one.
+struct OwnNode {
+    /// The config source (see [`NodeConfig`]) it was created from.
+    source: String,
+    /// The anonymity level it was created with.
+    anonymity: Option<Anonymity>,
+}
 
-fn own_node_source() -> MutexGuard<'static, Option<String>> {
-    OWN_NODE_SOURCE.lock().unwrap_or_else(|e| e.into_inner())
+static OWN_NODE: Mutex<Option<OwnNode>> = Mutex::new(None);
+
+fn own_node() -> MutexGuard<'static, Option<OwnNode>> {
+    OWN_NODE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Bootstrap delivery_module's node and report readiness, asynchronously.
@@ -443,9 +488,16 @@ fn own_node_source() -> MutexGuard<'static, Option<String>> {
 /// first consumer to bootstrap configures the node for every consumer after it;
 /// this module then joins that node and reports it as adopted. Drop these calls
 /// once the host bootstraps delivery_module and exposes it ready-to-use.
-pub(crate) fn start_delivery_bootstrap(preset: &str) {
+pub(crate) fn start_delivery_bootstrap(preset: &str, asked: Option<Anonymity>) {
+    // An init that retries the bootstrap can ask for another level than the
+    // init that installed the state.
+    anonymity::ask(asked);
     let config_path = env_override(DELIVERY_CONFIG_PATH_ENV);
-    let (config_json, source) = match delivery_config(preset, config_path.as_deref()) {
+    let NodeConfig {
+        json,
+        source,
+        anonymity,
+    } = match delivery_config(preset, asked, config_path.as_deref()) {
         Ok(config) => config,
         Err(e) => {
             tracing::error!("init: {e}");
@@ -457,10 +509,10 @@ pub(crate) fn start_delivery_bootstrap(preset: &str) {
 
     crate::modules()
         .delivery_module
-        .create_node_async(&config_json, move |res| match delivery_outcome(res) {
+        .create_node_async(&json, move |res| match delivery_outcome(res) {
             Ok(_) => {
-                *own_node_source() = Some(source);
-                start_node();
+                *own_node() = Some(OwnNode { source, anonymity });
+                start_node(anonymity);
             }
             Err(reason) => join_existing_node(source, reason),
         });
@@ -476,7 +528,13 @@ fn join_existing_node(source: String, reason: String) {
         .delivery_module
         .get_node_info_async("Version", move |res| match delivery_outcome(res) {
             Ok(_) => {
-                let adopted = own_node_source().as_deref() != Some(source.as_str());
+                // delivery_module does not tell a node's anonymity level, so it is
+                // known of this module's own node only.
+                let own = own_node()
+                    .as_ref()
+                    .filter(|node| node.source == source)
+                    .map(|node| node.anonymity);
+                let adopted = own.is_none();
                 if adopted {
                     tracing::warn!(
                         "delivery_module already has a node this module did not create \
@@ -484,15 +542,24 @@ fn join_existing_node(source: String, reason: String) {
                     );
                 }
                 with_display_mut(|d| d.delivery_state.adopted = adopted);
-                start_node();
+                start_node(own.flatten());
             }
             Err(_) => set_delivery_error(format!("delivery_module.createNode failed: {reason}")),
         });
 }
 
-/// Bootstrap step 2 of 2: start the node. Its outcome arrives as `nodeStarted`
-/// (see `record_node_started`).
-fn start_node() {
+/// Bootstrap step 2 of 2: start the node, which runs at the anonymity level
+/// `anonymity` where that is known. Its outcome arrives as `nodeStarted` (see
+/// `record_node_started`). A node that may send openly against the caller's
+/// setting is not joined at all.
+fn start_node(anonymity: Option<Anonymity>) {
+    if let Err(e) = anonymity::node_runs_at(anonymity) {
+        set_delivery_error(format!(
+            "{e}: the level is fixed when delivery_module creates its node, and changes only \
+             once delivery_module restarts"
+        ));
+        return;
+    }
     // Before the dispatch: on a running node `nodeStarted` can arrive before
     // `start`'s own answer.
     with_display_mut(|d| d.delivery_state.starting = true);
@@ -545,6 +612,7 @@ pub(crate) fn shutdown(mut ms: ModuleState) {
         let _ = handle.join();
     }
     with_display_mut(|d| *d = Display::default());
+    anonymity::forget_node();
     if let Some(handle) = ms.names_thread.take() {
         let _ = handle.join();
     }
@@ -651,6 +719,27 @@ fn protocol(convo_id: &str) -> Option<String> {
     }
 }
 
+/// Fails while nothing can be sent without going against the caller's anonymity
+/// setting. Asked before the client is, which logs a group's message as sent
+/// even when its publish fails.
+fn check_can_send() -> Result<(), CoreError> {
+    anonymity::check().map_err(CoreError::NotSent)
+}
+
+/// Fails for a text too large to go through the mix network, when nothing may go
+/// another way.
+fn check_size(content: &str, mix_only: bool) -> Result<(), CoreError> {
+    if mix_only && content.len() > mix_parts::MAX_TEXT {
+        return Err(CoreError::NotSent(format!(
+            "the message is too large to send with anonymity required: it has {} bytes, the \
+             limit is {}",
+            content.len(),
+            mix_parts::MAX_TEXT
+        )));
+    }
+    Ok(())
+}
+
 // ── Identity ─────────────────────────────────────────────────────────────────
 
 /// The account's address, which a peer needs to open a DirectV1 conversation
@@ -704,6 +793,7 @@ pub(crate) fn set_display_name(name: &str) -> Result<(), CoreError> {
 /// first message is sent separately via `send_message` once the peer has joined.
 /// Returns the local conversation id.
 pub(crate) fn create_conversation(peer_address: &str) -> Result<String, CoreError> {
+    check_can_send()?;
     // libchat op under the client lock. Publish is async (see SdkDelivery), so
     // this returns without blocking on the network.
     let chat_id = with_client(|client| client.create_direct_conversation(peer_address))??;
@@ -792,6 +882,7 @@ pub(crate) fn create_group_conversation(name: &str, desc: &str) -> Result<String
 /// members.
 pub(crate) fn add_group_members(convo_id: &str, peer_addresses: &[&str]) -> Result<(), CoreError> {
     check_live(convo_id)?;
+    check_can_send()?;
 
     with_client(|client| client.add_group_participants(convo_id, peer_addresses))??;
     crate::emit_conversation_updated(convo_id);
@@ -947,8 +1038,14 @@ pub(crate) fn send_message(convo_id: &str, content: &str) -> Result<(), CoreErro
     // this check and the record below is a benign race (the message goes out but
     // isn't kept for a convo the user just removed).
     check_live(convo_id)?;
+    check_can_send()?;
+    check_size(content, anonymity::mix_only())?;
 
-    let message_id = with_client(|client| client.send_message(convo_id, content.as_bytes()))??;
+    let (message_id, published, reports) = with_state(|ms| {
+        let (sent, published) =
+            published_by(|| ms.client.send_message(convo_id, content.as_bytes()));
+        sent.map(|message_id| (message_id, published, ms.reports.clone()))
+    })??;
 
     // Size, never the text: this file is handed to whoever is diagnosing a run,
     // and the one thing a chat log must not leak is what was said.
@@ -964,6 +1061,9 @@ pub(crate) fn send_message(convo_id: &str, content: &str) -> Result<(), CoreErro
     };
     with_display_mut(|d| record_message(d, message, false))?;
     crate::emit_message_sent(convo_id, content, ts as i64, &message_id);
+    // Last, as the send may have failed already, and the caller hears of the
+    // message first.
+    reports.name(published, convo_id, &message_id);
     Ok(())
 }
 
@@ -1004,6 +1104,7 @@ pub(crate) fn status() -> Status {
         delivery_state: d.delivery_state.state.as_str().to_string(),
         detail: d.delivery_state.detail.clone(),
         delivery_adopted: d.delivery_state.adopted,
+        anonymity: anonymity::status_str(anonymity::node()).to_owned(),
     })
 }
 
@@ -1273,12 +1374,79 @@ mod tests {
 
     #[test]
     fn delivery_config_without_a_file_uses_the_preset() {
-        let (config, source) = delivery_config("logos.dev", None).unwrap();
-        let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+        let node = delivery_config("logos.dev", None, None).unwrap();
+        let config: serde_json::Value = serde_json::from_str(&node.json).unwrap();
         assert_eq!(config["mode"], "Core");
         assert_eq!(config["preset"], "logos.dev");
         assert_eq!(config["messagingOverrides"]["logLevel"], "ERROR");
-        assert_eq!(source, "preset logos.dev");
+        assert_eq!(node.source, "preset logos.dev");
+    }
+
+    fn level_in(node: &NodeConfig) -> Option<String> {
+        let config: serde_json::Value = serde_json::from_str(&node.json).unwrap();
+        config["messagingOverrides"]["anonymityLevel"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn delivery_config_states_the_level_asked_for() {
+        for (asked, name) in [
+            (Anonymity::Off, "None"),
+            (Anonymity::Preferred, "Preferred"),
+            (Anonymity::Required, "Required"),
+        ] {
+            let node = delivery_config("logos.test", Some(asked), None).unwrap();
+            assert_eq!(level_in(&node).as_deref(), Some(name));
+            assert_eq!(node.anonymity, Some(asked));
+        }
+    }
+
+    #[test]
+    fn delivery_config_without_a_level_keeps_the_networks_own() {
+        for preset in ["logos.test", "logos.dev"] {
+            let node = delivery_config(preset, None, None).unwrap();
+            assert_eq!(level_in(&node).as_deref(), Some("Preferred"));
+            assert_eq!(node.anonymity, Some(Anonymity::Preferred));
+        }
+        let node = delivery_config("status.prod", None, None).unwrap();
+        assert_eq!(level_in(&node), None);
+        assert_eq!(node.anonymity, None);
+    }
+
+    /// The file is passed on as it is, so what it states is what counts.
+    #[test]
+    fn delivery_config_file_decides_the_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delivery.json");
+        for (file, anonymity) in [
+            (
+                r#"{"messagingOverrides":{"anonymityLevel":"Required"}}"#,
+                Some(Anonymity::Required),
+            ),
+            (
+                r#"{"messagingOverrides":{"anonymityLevel":"None"}}"#,
+                Some(Anonymity::Off),
+            ),
+            (r#"{"messagingOverrides":{"mix":true}}"#, None),
+        ] {
+            std::fs::write(&path, file).unwrap();
+            let node = delivery_config("logos.test", Some(Anonymity::Required), path.to_str());
+            assert_eq!(node.unwrap().anonymity, anonymity, "{file}");
+        }
+    }
+
+    #[test]
+    fn a_text_over_the_mix_limit_is_refused_with_the_limit() {
+        let fits = "x".repeat(mix_parts::MAX_TEXT);
+        let larger = "x".repeat(mix_parts::MAX_TEXT + 1);
+        assert!(check_size(&fits, true).is_ok());
+        assert!(check_size(&larger, false).is_ok());
+        let reason = check_size(&larger, true).unwrap_err().to_string();
+        assert!(
+            reason.contains(&mix_parts::MAX_TEXT.to_string()),
+            "{reason}"
+        );
     }
 
     #[test]
@@ -1289,13 +1457,13 @@ mod tests {
         std::fs::write(&path, file).unwrap();
         let path = path.to_str().unwrap();
 
-        let (config, source) = delivery_config("logos.test", Some(path)).unwrap();
-        let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+        let node = delivery_config("logos.test", None, Some(path)).unwrap();
+        let config: serde_json::Value = serde_json::from_str(&node.json).unwrap();
         assert_eq!(
             config,
             serde_json::from_str::<serde_json::Value>(file).unwrap()
         );
-        assert_eq!(source, format!("config file {path}"));
+        assert_eq!(node.source, format!("config file {path}"));
     }
 
     #[test]
@@ -1308,7 +1476,7 @@ mod tests {
         std::fs::write(&array, "[1, 2]").unwrap();
 
         for path in [&missing, &invalid, &array] {
-            let err = delivery_config("logos.test", Some(path.to_str().unwrap())).unwrap_err();
+            let err = delivery_config("logos.test", None, path.to_str()).unwrap_err();
             assert!(err.starts_with(DELIVERY_CONFIG_PATH_ENV), "{err}");
         }
     }

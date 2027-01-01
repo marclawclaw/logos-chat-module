@@ -22,7 +22,10 @@ use logos_rust_sdk::LogosError;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::anonymity;
 use crate::delivery_module::MessageReceivedEvent;
+use crate::mix_parts;
+use crate::reports::{note_published, Reports};
 
 /// The single home for chat's content-topic scheme. Both the outbound topic
 /// ([`content_topic_for`]) and the inbound prefix filter (`inbound.rs`) derive
@@ -156,7 +159,7 @@ pub(crate) struct SdkPublisher {
     /// delivery_module reports of the send later.
     accepted_tx: Sender<(String, PublishReceipt)>,
     /// Where a send delivery_module refused is reported.
-    reports_tx: Sender<DeliveryReport>,
+    reports: Reports,
     /// Where the messages a fetch finds go, for the bridge to forward.
     fetched_tx: Sender<MessageReceivedEvent>,
     /// Numbers the receipts `publish` returns.
@@ -168,17 +171,83 @@ impl SdkPublisher {
         subscribe_tx: Sender<String>,
         subscribes: Subscribes,
         accepted_tx: Sender<(String, PublishReceipt)>,
-        reports_tx: Sender<DeliveryReport>,
+        reports: Reports,
         fetched_tx: Sender<MessageReceivedEvent>,
     ) -> Self {
         Self {
             subscribe_tx,
             subscribes,
             accepted_tx,
-            reports_tx,
+            reports,
             fetched_tx,
             sends: Arc::default(),
         }
+    }
+
+    fn next_receipt(&self) -> PublishReceipt {
+        PublishReceipt::from(
+            self.sends
+                .fetch_add(1, Ordering::Relaxed)
+                .to_be_bytes()
+                .to_vec(),
+        )
+    }
+
+    /// Hands `payload` to delivery_module as one message, whose outcome is
+    /// reported under `receipt`.
+    fn send(&self, topic: &str, payload: &[u8], receipt: PublishReceipt) {
+        let accepted_tx = self.accepted_tx.clone();
+        let reports = self.reports.clone();
+        crate::modules()
+            .delivery_module
+            .send_async(topic, payload, move |res| {
+                let refused = match delivery_outcome(res) {
+                    Ok(Value::String(message_hash)) => {
+                        if accepted_tx.send((message_hash, receipt.clone())).is_ok() {
+                            return;
+                        }
+                        // The bridge has stopped, so nothing else will report the send.
+                        "delivery_module accepted a send nothing will report".to_owned()
+                    }
+                    Ok(other) => format!("delivery_module.send returned no message hash: {other}"),
+                    Err(e) => e,
+                };
+                reports.settle(receipt.clone(), Err(refused));
+            });
+    }
+
+    /// Publishes `envelope` under `receipt`. Every send of the chat core ends
+    /// here, the ones of its own accord too, so this is where none can leave
+    /// openly against the caller's setting.
+    fn publish_as(
+        &self,
+        receipt: &PublishReceipt,
+        envelope: AddressedEnvelope,
+    ) -> Result<(), String> {
+        anonymity::check()?;
+        // Topic derived from the recipient's delivery address; send_async base64url-
+        // encodes the envelope onto the lp_* wire.
+        let topic = content_topic_for(&envelope.delivery_address);
+        // Fire-and-forget: the synchronous `send` would block the dispatch thread on
+        // delivery's accept handshake, so hand off async and return a receipt. What
+        // becomes of the payload is reported under it: its id once delivery_module
+        // reports the message hash the callback receives as propagated, or none
+        // when the send fails.
+        let messages = if anonymity::mix_only() {
+            mix_parts::split(envelope.data)?
+        } else {
+            vec![envelope.data]
+        };
+        if let [message] = messages.as_slice() {
+            self.send(&topic, message, receipt.clone());
+        } else {
+            let parts: Vec<_> = messages.iter().map(|_| self.next_receipt()).collect();
+            self.reports.split(receipt, &parts);
+            for (message, part) in messages.iter().zip(parts) {
+                self.send(&topic, message, part);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -245,46 +314,11 @@ impl DeliveryService for SdkPublisher {
     type Error = String;
 
     fn publish(&mut self, envelope: AddressedEnvelope) -> Result<PublishedId, String> {
-        // Topic derived from the recipient's delivery address; send_async base64url-
-        // encodes the envelope onto the lp_* wire.
-        let topic = content_topic_for(&envelope.delivery_address);
-        // Fire-and-forget: the synchronous `send` would block the dispatch thread on
-        // delivery's accept handshake, so hand off async and return a receipt. What
-        // becomes of the payload is reported under it: its id once delivery_module
-        // reports the message hash the callback receives as propagated, or none
-        // when the send fails.
-        let receipt = PublishReceipt::from(
-            self.sends
-                .fetch_add(1, Ordering::Relaxed)
-                .to_be_bytes()
-                .to_vec(),
-        );
-        let accepted_tx = self.accepted_tx.clone();
-        let reports_tx = self.reports_tx.clone();
-        let sent = receipt.clone();
-        crate::modules()
-            .delivery_module
-            .send_async(&topic, &envelope.data, move |res| {
-                match delivery_outcome(res) {
-                    Ok(Value::String(message_hash)) => {
-                        if accepted_tx.send((message_hash, sent.clone())).is_ok() {
-                            return;
-                        }
-                        // The bridge has stopped, so nothing else will report the send.
-                        tracing::warn!("delivery_module accepted a send nothing will report");
-                    }
-                    Ok(other) => {
-                        tracing::error!("delivery_module.send returned no message hash: {other}")
-                    }
-                    Err(e) => tracing::error!("delivery_module.send failed: {e}"),
-                }
-                // The receiver is the client's worker; if it has gone away the client is
-                // being dropped, so a failed send is benign.
-                let _ = reports_tx.send(DeliveryReport {
-                    receipt: sent,
-                    delivery_info: None,
-                });
-            });
+        let receipt = self.next_receipt();
+        note_published(&receipt);
+        // Reported as well as returned: libchat drops the error of a group send.
+        self.publish_as(&receipt, envelope)
+            .inspect_err(|e| self.reports.settle(receipt.clone(), Err(e.clone())))?;
         Ok(PublishedId::Pending(receipt))
     }
 
@@ -379,9 +413,11 @@ impl Fetch {
 
 /// The `storeQuery` JSON that returns the messages `ids` name, with their data.
 fn store_query(ids: &[DeliveryMsgId]) -> Value {
+    // The id of a payload published in parts is the hashes of all of them.
     let hashes: Vec<String> = ids
         .iter()
-        .map(|id| format!("0x{}", hex::encode(id.as_bytes())))
+        .flat_map(|id| id.as_bytes().chunks(mix_parts::DELIVERY_ID_LEN))
+        .map(|hash| format!("0x{}", hex::encode(hash)))
         .collect();
     // logos-delivery requires the request id and the paging direction; it fills in
     // an empty request id itself.
@@ -569,6 +605,19 @@ mod tests {
                 "paginationForward": false,
                 "messageHashes": ["0x0a0b", "0xff"],
             })
+        );
+    }
+
+    #[test]
+    fn a_fetch_asks_for_every_part_of_a_payload() {
+        let (a, b) = ([0x0a; 32], [0x0b; 32]);
+        let query = store_query(&[DeliveryMsgId::from([a, b].concat())]);
+        assert_eq!(
+            query["messageHashes"],
+            json!([
+                format!("0x{}", "0a".repeat(32)),
+                format!("0x{}", "0b".repeat(32))
+            ])
         );
     }
 

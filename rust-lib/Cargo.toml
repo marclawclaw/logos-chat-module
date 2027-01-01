@@ -71,6 +71,9 @@ hex            = "0.4"
 # Reads the base64 payloads of the messages a Store node returns. Already in the
 # graph, so declaring it builds nothing new.
 base64         = "0.22"
+# Names the payloads that go over the mix network in parts. Already in the
+# graph, so declaring it builds nothing new.
+sha2           = "0.10"
 
 # libchat's `crypto` crate is written for the xeddsa 1.0 API. Cargo's
 # default SemVer resolution would pick 1.1.0 (released since), whose

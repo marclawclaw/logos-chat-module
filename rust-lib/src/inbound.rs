@@ -25,9 +25,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
-use logos_generic_chat::{
-    ConversationClass, DeliveryReport, Event, InboundPayload, PublishReceipt,
-};
+use logos_generic_chat::{ConversationClass, Event, InboundPayload, PublishReceipt};
 use logos_rust_sdk::{EventData, EventSubscription};
 
 use crate::actions::{
@@ -37,8 +35,10 @@ use crate::actions::{
 };
 use crate::delivery::Subscribes;
 use crate::delivery_module::MessageReceivedEvent;
+use crate::mix_parts::Joiner;
 use crate::module::{with_display, with_display_mut, DeliveryStateKind};
 use crate::persistence::ConversationKind;
+use crate::reports::{Outcome, Reports};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -51,7 +51,7 @@ pub(crate) struct SendEvents {
     pub(crate) accepted: Receiver<(String, PublishReceipt)>,
     pub(crate) propagated: EventSubscription,
     pub(crate) failed: EventSubscription,
-    pub(crate) reports: Sender<DeliveryReport>,
+    pub(crate) reports: Reports,
 }
 
 /// What the bridge forwards to the client: delivery_module's `messageReceived`,
@@ -111,24 +111,23 @@ fn run_bridge(
     } = receives;
     let mut node_started = Some(node_started);
     let mut seen = SeenMessages::default();
+    let mut joiner = Joiner::default();
     let mut propagated = Some(sends.propagated);
     let mut failed = Some(sends.failed);
     let mut outcomes = SendOutcomes::default();
-    // The receiver is the client's worker; if it has gone away the client is being
-    // dropped and the bridge is about to stop, so a failed send is benign.
-    let report = |report: Option<DeliveryReport>| {
-        if let Some(report) = report {
-            let _ = sends.reports.send(report);
+    let report = |settled: Option<(PublishReceipt, Outcome)>| {
+        if let Some((receipt, outcome)) = settled {
+            sends.reports.settle(receipt, outcome);
         }
     };
     while !stop.load(Ordering::Relaxed) {
         match messages.receiver().recv_timeout(POLL_INTERVAL) {
-            Ok(evt) => forward_message(&evt, &inbound_tx, &mut seen),
+            Ok(evt) => forward_message(&evt, &inbound_tx, &mut seen, &mut joiner),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
         while let Ok(msg) = fetched.try_recv() {
-            forward_unseen(msg, &inbound_tx, &mut seen);
+            forward_unseen(msg, &inbound_tx, &mut seen, &mut joiner);
         }
 
         drain(&mut node_started, |evt| {
@@ -197,7 +196,12 @@ fn drain(sub: &mut Option<EventSubscription>, mut handle: impl FnMut(&EventData)
 /// channel. Only chat topics pass: delivery_module's node serves every module that
 /// loads it, and its `messageReceived` carries each topic any of them subscribed.
 /// `Core::handle_payload` (inside the client) discriminates the rest.
-fn forward_message(evt: &EventData, inbound_tx: &Sender<InboundPayload>, seen: &mut SeenMessages) {
+fn forward_message(
+    evt: &EventData,
+    inbound_tx: &Sender<InboundPayload>,
+    seen: &mut SeenMessages,
+    joiner: &mut Joiner,
+) {
     let Some(msg) = crate::delivery_module::DeliveryModuleClient::decode_message_received(evt)
     else {
         tracing::warn!("inbound: messageReceived payload missing or malformed");
@@ -206,14 +210,16 @@ fn forward_message(evt: &EventData, inbound_tx: &Sender<InboundPayload>, seen: &
     if !msg.content_topic.starts_with(crate::delivery::TOPIC_PREFIX) {
         return;
     }
-    forward_unseen(msg, inbound_tx, seen);
+    forward_unseen(msg, inbound_tx, seen, joiner);
 }
 
-/// Push a message's payload to the client's inbound channel, once per hash.
+/// Push a message's payload to the client's inbound channel, once per hash. One
+/// that arrives in parts is pushed with its last part.
 fn forward_unseen(
     msg: MessageReceivedEvent,
     inbound_tx: &Sender<InboundPayload>,
     seen: &mut SeenMessages,
+    joiner: &mut Joiner,
 ) {
     if !seen.first_sighting(&msg.message_hash) {
         tracing::debug!(
@@ -223,12 +229,15 @@ fn forward_unseen(
         );
         return;
     }
-    // The receiver is the client's worker; if it has gone away the client is being
-    // dropped and the bridge is about to stop, so a failed send is benign.
-    let _ = inbound_tx.send(InboundPayload {
+    let payload = joiner.take(InboundPayload {
         data: msg.payload,
         delivery_info: crate::delivery::delivery_info(&msg.message_hash),
     });
+    // The receiver is the client's worker; if it has gone away the client is being
+    // dropped and the bridge is about to stop, so a failed send is benign.
+    if let Some(payload) = payload {
+        let _ = inbound_tx.send(payload);
+    }
 }
 
 const SEEN_CAPACITY: usize = 10_000;
@@ -274,20 +283,13 @@ enum SendOutcome {
 }
 
 impl SendOutcome {
-    /// What the client learns of this module's send of `message_hash` under
-    /// `receipt`.
-    fn report(self, receipt: PublishReceipt, message_hash: &str) -> DeliveryReport {
-        let delivery_info = match self {
-            SendOutcome::Propagated => crate::delivery::delivery_info(message_hash),
-            SendOutcome::Failed(reason) => {
-                tracing::warn!("delivery_module failed a send: {reason}");
-                None
-            }
+    /// What became of this module's send of `message_hash` under `receipt`.
+    fn report(self, receipt: PublishReceipt, message_hash: &str) -> (PublishReceipt, Outcome) {
+        let outcome = match self {
+            SendOutcome::Propagated => Ok(crate::delivery::delivery_info(message_hash)),
+            SendOutcome::Failed(reason) => Err(reason),
         };
-        DeliveryReport {
-            receipt,
-            delivery_info,
-        }
+        (receipt, outcome)
     }
 }
 
@@ -309,7 +311,7 @@ impl SendOutcomes {
         &mut self,
         message_hash: String,
         receipt: PublishReceipt,
-    ) -> Option<DeliveryReport> {
+    ) -> Option<(PublishReceipt, Outcome)> {
         let Some(at) = self
             .unclaimed
             .iter()
@@ -324,7 +326,7 @@ impl SendOutcomes {
 
     /// Record a message that reached the network. Returns the report for this
     /// module's send.
-    fn propagated(&mut self, message_hash: String) -> Option<DeliveryReport> {
+    fn propagated(&mut self, message_hash: String) -> Option<(PublishReceipt, Outcome)> {
         self.settle(message_hash, SendOutcome::Propagated)
     }
 
@@ -332,11 +334,19 @@ impl SendOutcomes {
     /// had not propagated. delivery_module also fails a message that did, as
     /// `NotStored` once no store node confirms it, which by then is no longer
     /// pending.
-    fn failed(&mut self, message_hash: String, reason: String) -> Option<DeliveryReport> {
+    fn failed(
+        &mut self,
+        message_hash: String,
+        reason: String,
+    ) -> Option<(PublishReceipt, Outcome)> {
         self.settle(message_hash, SendOutcome::Failed(reason))
     }
 
-    fn settle(&mut self, message_hash: String, outcome: SendOutcome) -> Option<DeliveryReport> {
+    fn settle(
+        &mut self,
+        message_hash: String,
+        outcome: SendOutcome,
+    ) -> Option<(PublishReceipt, Outcome)> {
         let Some(receipt) = self.pending.remove(&message_hash) else {
             self.hold(message_hash, outcome);
             return None;
@@ -481,7 +491,12 @@ mod tests {
         );
         let (tx, rx) = crossbeam_channel::unbounded();
 
-        forward_message(&event, &tx, &mut SeenMessages::default());
+        forward_message(
+            &event,
+            &tx,
+            &mut SeenMessages::default(),
+            &mut Joiner::default(),
+        );
 
         let inbound = rx.try_recv().unwrap();
         assert_eq!(inbound.data, payload);
@@ -499,8 +514,10 @@ mod tests {
     }
 
     /// The receipt a report is under and the delivery id it names.
-    fn names(report: Option<DeliveryReport>) -> Option<(PublishReceipt, Option<DeliveryInfo>)> {
-        report.map(|r| (r.receipt, r.delivery_info))
+    fn names(
+        report: Option<(PublishReceipt, Outcome)>,
+    ) -> Option<(PublishReceipt, Option<DeliveryInfo>)> {
+        report.map(|(receipt, outcome)| (receipt, outcome.ok().flatten()))
     }
 
     #[test]
@@ -615,8 +632,9 @@ mod tests {
         let (tx, rx) = crossbeam_channel::unbounded();
         let mut seen = SeenMessages::default();
 
-        forward_unseen(fetched("0x0a0b"), &tx, &mut seen);
-        forward_unseen(fetched("0x0a0b"), &tx, &mut seen);
+        let mut joiner = Joiner::default();
+        forward_unseen(fetched("0x0a0b"), &tx, &mut seen, &mut joiner);
+        forward_unseen(fetched("0x0a0b"), &tx, &mut seen, &mut joiner);
 
         let inbound = rx.try_recv().unwrap();
         assert_eq!(inbound.data, b"hi");
@@ -629,7 +647,7 @@ mod tests {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut seen = SeenMessages::default();
 
-        forward_unseen(fetched("0x0a0b"), &tx, &mut seen);
+        forward_unseen(fetched("0x0a0b"), &tx, &mut seen, &mut Joiner::default());
 
         assert!(!seen.first_sighting("0x0a0b"));
     }
