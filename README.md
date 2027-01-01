@@ -26,6 +26,9 @@ The aim is to stay compatible with the original. A change that the people you ch
 | **Typed messages**, such as images: `send_typed_message`, `get_typed_messages` and `typed_message_received` | **They see a line of garbled text for each typed message we send.** `chat-cli` shows its fallback line instead. The format is libchat's own, unchanged |
 | Several accounts side by side, and temporary ones: `create_account` and the calls beside it | Nothing: each is an account like any other |
 | **Hiding where messages come from**: `anonymity` in `init`'s config, off unless asked for. At `"required"`, a payload over 2,600 bytes goes out in parts that only this fork puts together | Short messages arrive as ever. **With someone who has it at `"required"`, they can't start a chat or receive a long message**: they don't see what came in parts |
+| **Running a group**: `set_group_metadata` renames it, `remove_group_members` takes people out, and `list_pending_group_changes` and `group_change_failed` tell what became of a change | They see the new name, and who was removed is out |
+| **Admins**: `set_member_role`, `set_invite_policy`, `own_role`, `invite_policy` and a member's `role`. Whoever makes a group is its admin. libchat has no roles, so they travel in a part of the group's data that it skips | **Their app knows no roles.** They can rename the group, invite and remove whoever they are, and our members follow. Where everybody runs this fork, each installation refuses what its author had no right to do. Only an admin can invite someone who uses the original |
+| **Leaving a group for good**: `leave_group`. libchat has no such thing, so it is a signed request of ours, on which a member's installation removes who asked. `left` tells it from being removed | Their app ignores the request and applies the removal. **With nobody but them left in the group, it goes on listing who left** |
 | **Groups.** Not a change of ours: libchat changed its group protocol after the original's 0.4.1, and this fork follows libchat's development version | **Groups don't work with release 0.4.1.** Its people join a group made here, but neither side gets the other's messages, and ours can't join a group made there. Direct chats work |
 
 A Rust [Logos Module](https://github.com/logos-co/logos-liblogos) that wraps
@@ -198,8 +201,8 @@ docker compose -f doctests/fleet/docker-compose.yml down
 
 `tests/interop/run.py` runs this fork and Logos' released `chat_module` side by side, on a network that only they are
 in, and checks that text, groups, typed messages, replies and reactions work between them as the table above says. It
-also restarts one of ours to see its chats go on, and takes the network down to see a message fail and be sent again. Run
-it after a change to the protocol or to the version of libchat.
+also has three of ours run a group between them, restarts one of ours to see its chats go on, and takes the network down
+to see a message fail and be sent again. Run it after a change to the protocol or to the version of libchat.
 
 ## Mix test
 
