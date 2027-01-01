@@ -2,12 +2,12 @@
 """Checks that this fork and Logos' released chat_module understand each other.
 
   tests/interop/run.py [check...]     all checks, if none is named: direct typed status replies identities restart group-ours
-                                      group-made-here group-made-there resend
+                                      group-run group-made-here group-made-there resend
 
-Three people run this fork and one runs Logos' release, each in a logosctl daemon of their own, on a network that only
+Four people run this fork and one runs Logos' release, each in a logosctl daemon of their own, on a network that only
 they are in: one delivery node, and a stand-in for the contact registry. Needs Linux, Nix with flakes, and Python 3.
-A group takes about two minutes to let somebody in, and the checks run side by side, but for the one that takes the
-network down.
+A group takes about two minutes for each change, and the checks run side by side, but for the one that takes the
+network down. All of them take about 20 minutes, most of it in group-run.
 
 Groups with the release are known not to work (KNOWN). It fails if a check has another outcome than expected, also if one
 of those starts to work: then take it out of KNOWN and out of the README's table.
@@ -128,6 +128,21 @@ class Person(Daemon):
         self.address = self.call("get_address")
         return self
 
+    def chat(self, chat):
+        return next((c for c in self.call("list_conversations") if c["convo_id"] == chat), None)
+
+    def roster(self, chat):
+        return {m["address"]: m["role"] for m in self.call("list_group_members", chat) if not m["pending"]}
+
+    def refused(self, reason, method, *args):
+        try:
+            self.call(method, *args)
+        except Failed as e:
+            if reason not in str(e):
+                raise Failed(f"refused for another reason than {reason!r}: {e}")
+        else:
+            raise Failed(f"{self.name} could {method}")
+
     def knows(self, chat):
         return any(c["convo_id"] == chat and not c["history_only"] for c in self.call("list_conversations"))
 
@@ -220,6 +235,74 @@ def check_replies(ana, ben, lou, noa):
     ana.call("set_reaction", chat, target, "\U0001F44D", "true")
     reaction = until("lou has nothing of the reaction", 60, lambda: lou.texts(chat)[2:])
     return f"both ways between two of ours. Logos' release shows {reply[0]!r} and {reaction[0]!r}"
+
+
+def check_group_run(ana, ben, noa, kim):
+    SOON = 420
+    names = lambda *people: "json:" + json.dumps([p.address for p in people])
+    chat = ana.call("create_group_conversation", "weekend", "")
+    ana.call("add_group_members", chat, names(ben, kim))
+    for guest in (ben, kim):
+        until(f"{guest.name} is not in the group", SOON, lambda: guest.knows(chat))
+
+    def agree(people, admins):
+        expected = {p.address: "admin" if p in admins else "member" for p in people}
+        for p in people:
+            until(f"{p.name} doesn't have the roster: {p.roster(chat)}", SOON, lambda: p.roster(chat) == expected)
+            if p.chat(chat)["own_role"] != expected[p.address]:
+                raise Failed(f"{p.name} is {p.chat(chat)['own_role']!r} to itself")
+
+    agree((ana, ben, kim), [ana])
+    time.sleep(5)
+    ana.says(chat, "hello both", ben, kim)
+    ben.refused("only an admin", "set_group_metadata", chat, "mine", "")
+    ana.call("set_member_role", chat, kim.address, "admin")
+    agree((ana, ben, kim), [ana, kim])
+
+    # Asked for right before the end: it waits in the store, and is made after the restart.
+    kim.call("set_group_metadata", chat, "sailing", "on Sunday")
+    kim.call("set_invite_policy", chat, "admins")
+    waiting = [c["change"] for c in kim.call("list_pending_group_changes", chat)]
+    if waiting != ["metadata", "invite_policy"]:
+        raise Failed(f"kim's changes wait as {waiting}")
+    kim.stop()
+    kim.start()
+    kim.online()
+    for p in (ana, ben, kim):
+        until(f"{p.name} doesn't have the new name and policy: {p.chat(chat)}", SOON, lambda: (c := p.chat(chat)) and (
+            c.get("name"), c.get("description"), c["invite_policy"]) == ("sailing", "on Sunday", "admins"))
+    until("kim's changes still wait", 30, lambda: not kim.call("list_pending_group_changes", chat))
+    ben.refused("only an admin", "add_group_members", chat, names(noa))
+    time.sleep(5)
+    kim.says(chat, "hello from kim", ana, ben)
+
+    ana.call("remove_group_members", chat, names(ben))
+    agree((ana, kim), [ana, kim])
+    until("ben doesn't know that he was removed", SOON, lambda: ben.call("get_conversation_status", chat) == "closed")
+    if ben.chat(chat)["left"] or ben.texts(chat) != ["hello both", "hello from kim"]:
+        raise Failed(f"ben has {ben.chat(chat)}")
+    ben.refused("you were removed", "send_message", chat, "hello?")
+    time.sleep(5)
+    ana.says(chat, "without ben", kim)
+
+    ana.call("leave_group", chat)
+    if not ana.chat(chat)["left"] or ana.call("get_conversation_status", chat) != "closed":
+        raise Failed(f"ana left, and has {ana.chat(chat)}")
+    ana.refused("you left", "send_message", chat, "one more")
+    agree((kim,), [kim])
+    kim.refused("remove yourself", "remove_group_members", chat, names(kim))
+
+    kim.call("add_group_members", chat, names(ana))
+    until("ana is not back", SOON, lambda: not ana.chat(chat)["left"])
+    agree((ana, kim), [kim])
+    time.sleep(5)
+    kim.says(chat, "welcome back", ana)
+    ana.says(chat, "thanks", kim)
+    if ana.texts(chat) != ["hello from kim", "welcome back"]:
+        raise Failed(f"ana has {ana.texts(chat)}")
+    if "without ben" in ben.texts(chat) or "welcome back" in ben.texts(chat):
+        raise Failed("ben reads what was sent after he was removed")
+    return "roles, a rename that waited through a restart, a policy that holds, a removal, and leaving and coming back"
 
 
 def check_identities(ana, ben, lou, noa):
@@ -324,6 +407,7 @@ CHECKS = {
     "identities": check_identities,
     "restart": check_restart,
     "group-ours": lambda ana, ben, lou, noa: group(ana, ben, "ours"),
+    "group-run": check_group_run,
     "group-made-here": lambda ana, ben, lou, noa: group(ana, lou, "made here"),
     "group-made-there": lambda ana, ben, lou, noa: group(lou, ben, "made there"),
     "resend": check_resend,
@@ -352,11 +436,11 @@ def main(names):
         boot.serve()
         env = {"LOGOS_CHAT_DELIVERY_CONFIG_PATH": f"{root}/delivery.json", "LOGOS_CHAT_CONTACT_REGISTRY_URL": registry()}
         people = []
-        for name, module in (("ana", OURS), ("ben", OURS), ("lou", THEIRS), ("noa", OURS)):
+        for name, module in (("ana", OURS), ("ben", OURS), ("lou", THEIRS), ("noa", OURS), ("kim", OURS)):
             people.append(Person(logosctl, root, name, module, [*needed, chat[module]], env))
             daemons.append(people[-1])
             people[-1].online()
-        print("ana, ben and noa run this fork, lou Logos' release 0.4.1", flush=True)
+        print("ana, ben, noa and kim run this fork, lou Logos' release 0.4.1", flush=True)
         def report(name, check):
             try:
                 found, works = check(), True
@@ -368,11 +452,13 @@ def main(names):
             print(f"{says:<6}{name}: {found}", flush=True)
 
         with concurrent.futures.ThreadPoolExecutor() as pool:
-            running = {pool.submit(CHECKS[name], *people): name for name in names if name != LAST}
+            *four, kim = people
+            with_whom = lambda name: (four[0], four[1], four[3], kim) if name == "group-run" else four
+            running = {pool.submit(CHECKS[name], *with_whom(name)): name for name in names if name != LAST}
             for done in concurrent.futures.as_completed(running):
                 report(running[done], done.result)
         if LAST in names:
-            report(LAST, lambda: CHECKS[LAST](*people, boot))
+            report(LAST, lambda: CHECKS[LAST](*four, boot))
     finally:
         for daemon in daemons:
             subprocess.run([logosctl, "--config-dir", f"{daemon.home}/logos", "daemon", "stop"], env=daemon.env, capture_output=True)
