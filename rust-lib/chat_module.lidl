@@ -489,8 +489,8 @@ module phi_chat_module {
   ; minutes, longer while members are away, and until then they read along. It is
   ; done only when list_group_members no longer lists them, which members_changed
   ; reports. Should another member's change be applied instead, which happens when
-  ; two are made at about the same time, nobody is removed and no event says so:
-  ; look at the roster, and call this again. This module doesn't by itself.
+  ; two are made at about the same time, the removal is made again by itself, also
+  ; after a restart, until they are out.
   ;
   ; Addresses that are not in the group are skipped; the call fails when none is,
   ; for the account's own address, and while another change made here is still to
@@ -536,7 +536,8 @@ module phi_chat_module {
   method set_invite_policy(convo_id: tstr, policy: tstr) -> result
   ; The changes asked for here with the three calls above that the group doesn't
   ; have yet, oldest first. Empty for an unknown conversation. Invites that wait
-  ; are in list_group_members, and a removal that waits is nowhere.
+  ; are in list_group_members, and a removal that waits is nowhere: until it is
+  ; made, the member is still in the roster.
   method list_pending_group_changes(convo_id: tstr) -> [GroupChange]
 
   ; --- reading and writing ---
@@ -580,7 +581,12 @@ module phi_chat_module {
   ; raise message_sent. Success means the message was handed to delivery_module,
   ; not that delivery sent it or that any peer received it; message_failed
   ; reports one that delivery gave up on. Fails on an unknown convo_id, and for a
-  ; group the account left or was removed from. With
+  ; group the account left or was removed from. It also fails, with "was revoked by
+  ; its account" in the reason, while the conversation has an installation that its
+  ; account revoked, which could still read along. A group removes it by itself; in
+  ; one with admins an admin's installation has to. In a direct conversation it
+  ; stays so: open a new one with create_conversation. That happens when the other
+  ; side runs Logos' released chat_module and restarted, for one. With
   ; anonymity "required" it also fails, and sends nothing, for content over
   ; 16 KiB, and while the delivery node is not known to send through the mix
   ; network only; create_conversation and add_group_members fail for the latter
@@ -693,12 +699,11 @@ module phi_chat_module {
   event conversation_updated(convo_id: tstr)
   ; A change to a group that was asked for here was not made, and won't be. change
   ; is "metadata", "role" or "invite_policy", as in GroupChange, or "invite" for an
-  ; account that add_group_members was to add, which has to be invited again.
+  ; account that add_group_members was to add, when by now only an admin may.
   ; address is the account it was about, empty for "metadata" and "invite_policy".
   ; reason is a human-readable text. It follows when the account is no admin any
   ; more, the member is gone, the group would have no admin left, or the account is
-  ; out of the group. A removal that lost is not reported (see
-  ; remove_group_members).
+  ; out of the group.
   event group_change_failed(convo_id: tstr, change: tstr, address: tstr, reason: tstr)
   ; This instance applied a commit that changed the group's roster. Call
   ; list_group_members for the roster it applied.

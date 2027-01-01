@@ -1766,10 +1766,10 @@ fn a_call_that_cannot_work_says_why() {
     assert!(group::parse_invite_policy("nobody").is_err());
 }
 
-/// Of two changes at once the group takes one. An invite that lost is reported with
-/// whom it was for, and the group goes on.
+/// Of two changes at once the group takes one, by chance. The library makes the other
+/// again, so an invite gets there either way, and nothing is reported.
 #[test]
-fn an_invite_that_lost_to_another_change_is_reported() {
+fn an_invite_that_crosses_another_change_gets_there() {
     let instance = Instance::new();
     let running = instance.start();
     let raya = create(&running.wiring, "", false).unwrap();
@@ -1780,25 +1780,39 @@ fn an_invite_that_lost_to_another_change_is_reported() {
         ConvoHandle::from(rayas.clone()),
     );
 
-    // Which one wins is chance.
-    let lost = (0..20).find_map(|round| {
+    for round in 0..4 {
         let guest = create(&running.wiring, "", true).unwrap();
         wait_for("raya to be free to invite", || {
             group::add_members(&as_raya, &[&guest]).ok()
         });
         group::set_metadata(&as_saro, &format!("round {round}"), "").unwrap();
-        wait_for("the invite to end", || {
-            let failed = events_of("group_change_failed", &rayas).pop();
-            let is_in = roster(&rayas).iter().any(|(member, _)| *member == guest);
-            (failed.is_some() || is_in).then_some(failed)
-        })
-        .inspect(|failed| assert_eq!(failed[2], json!(guest)))
-    });
+        wait_for("the guest to be in", || {
+            roster(&rayas)
+                .iter()
+                .any(|(member, _)| *member == guest)
+                .then_some(())
+        });
+    }
 
-    let lost = lost.expect("an invite lost in 20 rounds");
-    assert_eq!(lost[1], "invite");
-    assert!(lost[3].as_str().unwrap().contains("invite them again"));
+    assert!(events_of("group_change_failed", &rayas).is_empty());
     hear_each_other(&convo, &rayas, "still here");
+}
+
+/// Since the invite was sent, the group lets only admins invite.
+#[test]
+fn an_invite_the_group_no_longer_allows_is_reported() {
+    let instance = Instance::new();
+    let running = instance.start();
+    let raya = create(&running.wiring, "", false).unwrap();
+    let convo = create_group_conversation(&primary(), "weekend", "").unwrap();
+
+    group::record_invite_lost(&primary(), &convo, &[raya.parse().unwrap()]);
+
+    let events = events_of("group_change_failed", &convo);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0][1], "invite");
+    assert_eq!(events[0][2], json!(raya));
+    assert!(events[0][3].as_str().unwrap().contains("only an admin"));
 }
 
 /// Somebody took the role away while the change waited.

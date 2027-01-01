@@ -347,11 +347,11 @@ pub(crate) fn record_change_failed(
     }
 }
 
-const INVITE_LOST: &str = "somebody else changed the group at the same time; invite them again";
+const INVITE_LOST: &str = "by now only an admin can invite people to this group";
 
 /// The accounts an invite sent here was for are not added.
 pub(crate) fn record_invite_lost(account: &ChatAccount, convo_id: &str, invited: &[AccountAddr]) {
-    tracing::warn!("an invite to {convo_id} lost to another change");
+    tracing::warn!("an invite to {convo_id} was given up: only an admin may invite by now");
     if is_listed(account, convo_id) {
         let handle = account.handle(convo_id);
         for address in invited {
