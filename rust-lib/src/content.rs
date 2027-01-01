@@ -4,6 +4,10 @@
 
 use message_types::{ContentId, MessageContent};
 
+/// The largest body [`encode`] makes. delivery_module drops a message over
+/// 150 KiB after it was accepted, and encryption adds to this.
+const MAX_BODY: usize = 100_000;
+
 /// A body as this module handles it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Body {
@@ -54,20 +58,27 @@ pub(crate) fn text(bytes: &[u8]) -> String {
 ///
 /// # Errors
 /// When `typed` names no content type, or text, which goes out without an
-/// envelope.
+/// envelope, or is too large.
 pub(crate) fn encode(typed: &Typed) -> Result<Vec<u8>, String> {
     match typed.content_type.as_str() {
         "" => return Err("the content type is empty".into()),
         message_types::TEXT => return Err("send text with send_message".into()),
         _ => {}
     }
-    message_types::encode_content(
+    let body = message_types::encode_content(
         &typed.content_type,
         &typed.payload,
         typed.in_reply_to.as_deref().map(ContentId::new).as_ref(),
         typed.fallback.as_deref(),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    if body.len() > MAX_BODY {
+        return Err(format!(
+            "{} bytes is over the limit of {MAX_BODY}",
+            body.len()
+        ));
+    }
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -107,6 +118,16 @@ mod tests {
         ] {
             assert_eq!(read(bytes), Body::Text(shown.into()));
         }
+    }
+
+    #[test]
+    fn what_delivery_would_drop_is_refused() {
+        let sized = |len| Typed {
+            payload: vec![0; len],
+            ..image()
+        };
+        assert!(encode(&sized(MAX_BODY - 200)).is_ok());
+        assert!(encode(&sized(MAX_BODY)).is_err());
     }
 
     #[test]

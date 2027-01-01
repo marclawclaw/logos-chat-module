@@ -80,8 +80,10 @@ module phi_chat_module {
     ; The media type of the payload, such as "image/webp". Not "text/plain":
     ; text goes through send_message.
     content_type: tstr
-    ; The payload, in standard base64. Small ones only: about 3 KB fits through
-    ; the mixnet, and delivery_module sends what doesn't fit without it.
+    ; The payload, in standard base64. With the other fields it may take up
+    ; 100,000 bytes. Much less fits through the mixnet: about 1.4 KB in a busy
+    ; conversation. By default delivery_module sends what doesn't fit without
+    ; the mixnet, and nothing says so.
     payload_base64: tstr
     ; One line for an app that doesn't know the content type to show instead.
     ? fallback: tstr
@@ -292,9 +294,10 @@ module phi_chat_module {
   ; its user a line of garbled text for each.
   method send_typed_message(convo_id: tstr, content: TypedContent) -> result
   ; The typed messages this installation holds for a conversation whose seq is
-  ; above after_seq, oldest first and 200 at most. Start at 0, then ask again
-  ; with the last one's seq until none are left. They survive a restart. An
-  ; unknown conversation reports an empty list rather than failing.
+  ; above after_seq, oldest first: 200 at most, and fewer if they are large.
+  ; Start at 0, then ask again with the last one's seq until none are left. They
+  ; survive a restart. An unknown conversation reports an empty list rather than
+  ; failing.
   method get_typed_messages(convo_id: tstr, after_seq: int) -> [TypedMessage]
   ; Label a conversation for this installation; empty clears the label. Local
   ; only — unlike a group's name, no other member sees it. Raises

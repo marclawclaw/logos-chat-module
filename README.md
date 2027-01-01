@@ -17,7 +17,7 @@ The aim is to stay compatible with the original. A change that the people you ch
 |---|---|
 | Module ID, display name and docs | Nothing |
 | `get_messages` gives received messages their `message_id` too | Nothing |
-| Text that arrives in libchat's `message-types` envelope, as `chat-cli` sends it, is read. Text still goes out without one | Nothing |
+| Text that arrives in libchat's `message-types` envelope, as `chat-cli` sends it, is read, though not which message it replies to. Text still goes out without one | Nothing |
 | **Typed messages**, such as images: `send_typed_message`, `get_typed_messages` and `typed_message_received` | **They see a line of garbled text for each typed message we send.** `chat-cli` shows its fallback line instead. The format is libchat's own, unchanged |
 
 A Rust [Logos Module](https://github.com/logos-co/logos-liblogos) that wraps

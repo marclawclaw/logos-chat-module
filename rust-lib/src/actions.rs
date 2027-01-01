@@ -95,8 +95,11 @@ pub(crate) enum InitError {
 /// rehydrated previews agree.
 const PREVIEW_MAX_CHARS: usize = 160;
 
-/// How many typed messages one read returns.
+/// How many typed messages one read returns at most.
 const TYPED_PAGE: usize = 200;
+
+/// The bytes of typed messages after which a read takes no further one.
+const TYPED_PAGE_BYTES: usize = 1_000_000;
 
 // ── Lifecycle ────────────────────────────────────────────────────────────────
 
@@ -1030,9 +1033,15 @@ pub(crate) fn get_typed_messages(convo_id: &str, after_seq: i64) -> Vec<TypedMes
         Some(chat_db) => persistence::typed_messages(chat_db, convo_id, after_seq, TYPED_PAGE),
         None => Ok(Vec::new()),
     });
+    let mut bytes = 0;
     page.inspect_err(|e| tracing::error!("reading typed messages failed: {e}"))
         .unwrap_or_default()
         .into_iter()
+        .take_while(|stored| {
+            let wanted = bytes < TYPED_PAGE_BYTES;
+            bytes += stored.message.content.len();
+            wanted
+        })
         .filter_map(|stored| {
             let Body::Typed(typed) = content::read(&stored.message.content) else {
                 return None;
