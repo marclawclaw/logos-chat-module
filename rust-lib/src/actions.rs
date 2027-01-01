@@ -46,7 +46,9 @@ use crate::group::{self, Details, Membership};
 use crate::mix_parts;
 use crate::reaction::{self, Reaction};
 use crate::reports::inviting;
+use crate::revision::{self, Revision};
 use crate::status;
+use crate::timer;
 use crate::{Conversation, GroupMember, Message, Status, TypedContent, TypedMessage};
 
 /// The devnet registry: DirectV1 publishes this installation's key package there
@@ -90,7 +92,8 @@ use crate::module::{
 use crate::names::Names;
 use crate::network::Network;
 use crate::persistence::{
-    self, display_message, AppState, ChatSession, ConversationKind, MessageStates,
+    self, display_message, AppState, ChatSession, ConversationKind, Disappears, Kind,
+    MessageStates, Revised, SendState, Waiting,
 };
 use crate::privacy::Scope;
 
@@ -127,6 +130,8 @@ pub(crate) enum CoreError {
     NoMessage,
     #[error("the message cannot be sent again: {0}")]
     CannotResend(String),
+    #[error("the message cannot be changed: {0}")]
+    CannotRevise(String),
     #[error("this is not a group")]
     NotAGroup,
     #[error("you can't remove yourself from a group; leave it instead")]
@@ -258,7 +263,7 @@ pub(crate) fn initialize(
 pub(crate) fn open_account(
     wiring: &Wiring,
     home: Home,
-    chat_db: rusqlite::Connection,
+    mut chat_db: rusqlite::Connection,
     feeds: Sender<Feed>,
 ) -> Result<(ChatAccount, Receiver<Event>), InitError> {
     // libchat's state: the installation's key, its key packages and what it holds
@@ -301,6 +306,9 @@ pub(crate) fn open_account(
     let (client, events) = built.inspect_err(|_| publisher.leave())?;
 
     persistence::fail_interrupted_sends(&chat_db)
+        .map_err(|e| InitError::Internal(format!("write chat.db failed: {e}")))
+        .inspect_err(|_| publisher.leave())?;
+    persistence::erase_due(&mut chat_db, now_ms())
         .map_err(|e| InitError::Internal(format!("write chat.db failed: {e}")))
         .inspect_err(|_| publisher.leave())?;
     let state = read_back(&chat_db, &client).inspect_err(|_| publisher.leave())?;
@@ -921,7 +929,7 @@ pub(crate) fn non_empty(s: &str) -> Option<String> {
 
 /// A message of the conversation `convo_id`, recorded in the chat of the same
 /// id: each conversation is its own chat until a rule bundles several.
-fn chat_message(
+pub(crate) fn chat_message(
     convo_id: &str,
     direction: Direction,
     timestamp_ms: u64,
@@ -941,26 +949,28 @@ fn chat_message(
 
 /// Record `message` in `chat.db`, with its chat's row when `chat_changed`, and
 /// append it to the chat's list. The list takes it even when the write fails,
-/// as the message was already sent or decrypted. No-op for a chat that is gone.
+/// as the message was already sent or decrypted. Returns its `seq`, `None` for a chat
+/// that is gone.
 fn record_message(
     d: &mut Display,
     message: message_store::Message,
     chat_changed: bool,
-) -> Result<(), CoreError> {
+) -> Result<Option<i64>, CoreError> {
     let Some(session) = d.state.chats.get_mut(&message.chat_id) else {
-        return Ok(());
+        return Ok(None);
     };
     let chat_db = d.chat_db.as_mut().ok_or(CoreError::NotInit)?;
     let recorded =
         persistence::record_message(chat_db, chat_changed.then_some(&*session), &message);
-    session.messages.push(display_message(message, false));
-    recorded?;
-    Ok(())
+    let last = session.messages.last().map_or(0, |m| m.seq);
+    let seq = *recorded.as_ref().unwrap_or(&last);
+    session.messages.push(display_message(seq, message, false));
+    Ok(Some(recorded?))
 }
 
 /// Record a typed message in `chat.db`, with its chat's row when
 /// `chat_changed`. Returns its `seq`.
-fn record_typed(
+pub(crate) fn record_typed(
     d: &mut Display,
     message: &message_store::Message,
     chat_changed: bool,
@@ -1014,7 +1024,7 @@ pub(crate) fn check_can_send() -> Result<(), CoreError> {
 
 /// Fails for a message of `len` bytes, too large to go through the mix network, when nothing may go
 /// another way.
-fn check_size(len: usize, mix_only: bool) -> Result<(), CoreError> {
+pub(crate) fn check_size(len: usize, mix_only: bool) -> Result<(), CoreError> {
     if mix_only && len > mix_parts::MAX_TEXT {
         return Err(CoreError::NotSent(format!(
             "the message is too large to send with anonymity required: it has {len} bytes, the \
@@ -1339,6 +1349,7 @@ fn conversations(account: &ChatAccount) -> Vec<Conversation> {
                 own_role: s.membership.role().to_owned(),
                 invite_policy: s.membership.invite_policy().to_owned(),
                 left: s.membership == Membership::Left,
+                disappear_after_s: s.timer.map_or(0, |timer| timer.seconds.into()),
             })
             .collect()
     })
@@ -1357,24 +1368,44 @@ pub(crate) fn get_messages(convo: &ConvoHandle) -> Vec<Message> {
             .map(|s| s.messages.as_slice())
             .unwrap_or(&[])
             .iter()
-            .map(|m| Message {
-                from_self: m.from_self,
-                content: m.content.clone(),
-                timestamp_ms: m.timestamp_ms as i64,
-                sender: m.sender.clone(),
-                message_id: m.message_id.clone(),
-                delivered: m.delivered,
-                status: status_of(&states, m.from_self, m.message_id.as_deref(), m.delivered),
-                delivered_to: states.delivered_to(m.message_id.as_deref()),
-                in_reply_to: m.in_reply_to.clone(),
-                reactions: reactions_of(&account, &states, m.message_id.as_deref()),
+            .map(|m| {
+                let Extras {
+                    sent,
+                    reactions,
+                    revised,
+                    disappears,
+                } = extras(
+                    &account,
+                    &states,
+                    (Kind::Text, m.seq),
+                    m.sender.as_deref(),
+                    m.message_id.as_deref(),
+                    m.from_self.then_some(m.delivered),
+                );
+                Message {
+                    seq: m.seq,
+                    from_self: m.from_self,
+                    content: m.content.clone(),
+                    timestamp_ms: m.timestamp_ms as i64,
+                    sender: m.sender.clone(),
+                    message_id: m.message_id.clone(),
+                    delivered: sent.status == "delivered",
+                    status: sent.status.to_owned(),
+                    delivered_to: sent.delivered_to,
+                    in_reply_to: m.in_reply_to.clone(),
+                    reactions,
+                    edited: revised == Some(Revised::Edited),
+                    deleted: revised == Some(Revised::Deleted),
+                    disappear_after_s: disappears.map_or(0, |d| d.seconds.into()),
+                    disappears_at_ms: disappears.and_then(|d| d.at_ms),
+                }
             })
             .collect()
     })
 }
 
 /// What is known of the messages of `convo_id`. A failed read is logged.
-fn message_states(d: &Display, convo_id: &str) -> MessageStates {
+pub(crate) fn message_states(d: &Display, convo_id: &str) -> MessageStates {
     let read = d
         .chat_db
         .as_ref()
@@ -1384,16 +1415,36 @@ fn message_states(d: &Display, convo_id: &str) -> MessageStates {
         .unwrap_or_default()
 }
 
-/// A message's `status`, empty for a received one.
-fn status_of(
+/// What is known of a message beside its content.
+struct Extras {
+    /// Empty for a received one.
+    sent: SendState,
+    reactions: Vec<crate::Reaction>,
+    revised: Option<Revised>,
+    disappears: Option<Disappears>,
+}
+
+/// `delivered` is there for a message this installation sent.
+fn extras(
+    account: &ChatAccount,
     states: &MessageStates,
-    from_self: bool,
+    (kind, seq): (Kind, i64),
+    sender: Option<&str>,
     message_id: Option<&str>,
-    delivered: bool,
-) -> String {
-    match from_self {
-        true => states.status(message_id, delivered).to_owned(),
-        false => String::new(),
+    delivered: Option<bool>,
+) -> Extras {
+    let own = account.address.to_string();
+    let revised = states.revised(message_id, sender.unwrap_or(&own));
+    Extras {
+        sent: delivered.map_or_else(SendState::default, |delivered| {
+            states.sent(message_id, delivered)
+        }),
+        reactions: match revised {
+            Some(Revised::Deleted) => Vec::new(),
+            _ => reactions_of(account, states, message_id),
+        },
+        revised,
+        disappears: states.disappears(kind, seq),
     }
 }
 
@@ -1417,34 +1468,40 @@ fn reactions_of(
 
 /// Encrypt and publish `body`. Returns the message's id. The caller holds
 /// [`ChatAccount::lock_sends`] until it has recorded the message.
-fn send(account: &ChatAccount, convo_id: &str, body: &[u8]) -> Result<String, CoreError> {
+pub(crate) fn send(
+    account: &ChatAccount,
+    convo_id: &str,
+    body: &[u8],
+) -> Result<String, CoreError> {
     Ok(account.with_client(|client| client.send_message(convo_id, body))??)
 }
 
 /// Notes that the message `message_id` is being sent.
-fn mark_sending(d: &Display, convo_id: &str, message_id: &str) -> Result<(), CoreError> {
+pub(crate) fn mark_sending(d: &Display, convo_id: &str, message_id: &str) -> Result<(), CoreError> {
     let chat_db = d.chat_db.as_ref().ok_or(CoreError::NotInit)?;
     Ok(persistence::mark_sending(chat_db, convo_id, message_id)?)
 }
 
 /// Sends the message `message_id` of this installation again: the same bytes, so
-/// whoever has it already drops the copy.
+/// whoever has it already drops the copy. Of one that was edited or deleted it is
+/// what told the others so.
 pub(crate) fn resend_message(convo: &ConvoHandle, message_id: &str) -> Result<(), CoreError> {
     let (account, convo_id) = (accounts::find(convo.account.as_ref())?, &convo.convo_id);
     check_open(&account, convo_id)?;
     check_can_send()?;
     let _sending = account.lock_sends();
-    account.with_display(|d| check_resendable(d, convo_id, message_id))?;
-    account.with_client(|client| client.resend_message(convo_id, message_id))??;
-    tracing::info!("sent a message again to {convo_id}");
-    account.with_display(|d| mark_sending(d, convo_id, message_id))?;
+    for sent_as in account.with_display(|d| resendable(d, convo_id, message_id))? {
+        account.with_client(|client| client.resend_message(convo_id, &sent_as))??;
+        tracing::info!("sent a message again to {convo_id}");
+        account.with_display(|d| mark_sending(d, convo_id, &sent_as))?;
+    }
     crate::emit_message_status_changed(&account.handle(convo_id), message_id, "sending");
     Ok(())
 }
 
-/// Fails unless `message_id` names one message sent here that nobody is known to
-/// have and that is not on its way.
-fn check_resendable(d: &Display, convo_id: &str, message_id: &str) -> Result<(), CoreError> {
+/// The ids of what to send again for `message_id`. Fails unless it names one
+/// message sent here that nobody is known to have and that is not on its way.
+fn resendable(d: &Display, convo_id: &str, message_id: &str) -> Result<Vec<String>, CoreError> {
     let refuse = |why: &str| Err(CoreError::CannotResend(why.to_owned()));
     match sent_under(d, convo_id, message_id)? {
         0 => return refuse("no message sent here has this id"),
@@ -1453,16 +1510,30 @@ fn check_resendable(d: &Display, convo_id: &str, message_id: &str) -> Result<(),
     }
     let chat_db = d.chat_db.as_ref().ok_or(CoreError::NotInit)?;
     let states = persistence::message_states(chat_db, convo_id)?;
-    if states.status(Some(message_id), false) == "sending" {
-        return refuse("it is still being sent");
+    let carriers = states.carriers(Some(message_id));
+    if carriers.is_empty() {
+        return match states.sent(Some(message_id), false).status {
+            "sending" => refuse("it is still being sent"),
+            _ => Ok(vec![message_id.to_owned()]),
+        };
     }
-    Ok(())
+    let waiting = carriers
+        .iter()
+        .filter(|(_, status)| !matches!(*status, "sending" | "delivered"));
+    match waiting.map(|(id, _)| (*id).to_owned()).collect::<Vec<_>>() {
+        ids if ids.is_empty() => refuse("it is still being sent, or has arrived"),
+        ids => Ok(ids),
+    }
 }
 
 /// How many messages this installation sent to `convo_id` under
 /// `message_id`. libchat counts a DirectV1 conversation's messages anew in each
 /// session, so a text sent first in two of them has one id.
-fn sent_under(d: &Display, convo_id: &str, message_id: &str) -> Result<usize, CoreError> {
+pub(crate) fn sent_under(
+    d: &Display,
+    convo_id: &str,
+    message_id: &str,
+) -> Result<usize, CoreError> {
     let session = d.state.chats.get(convo_id).ok_or(CoreError::NotFound)?;
     let chat_db = d.chat_db.as_ref().ok_or(CoreError::NotInit)?;
     let texts = session
@@ -1473,7 +1544,7 @@ fn sent_under(d: &Display, convo_id: &str, message_id: &str) -> Result<usize, Co
 }
 
 pub(crate) fn send_message(convo: &ConvoHandle, content: &str) -> Result<(), CoreError> {
-    send_text(convo, content, content.as_bytes()).map(drop)
+    send_text(convo, content, None).map(drop)
 }
 
 /// Send a text that answers the message `in_reply_to`. Returns its id.
@@ -1482,23 +1553,26 @@ pub(crate) fn send_reply(
     content: &str,
     in_reply_to: &str,
 ) -> Result<String, CoreError> {
-    let body = content::encode_reply(content, in_reply_to).map_err(CoreError::BadContent)?;
-    send_text(convo, content, &body)
+    send_text(convo, content, Some(in_reply_to))
 }
 
-/// Send the text `content`, which goes out as `body`, and record it. Returns its
-/// id.
-fn send_text(convo: &ConvoHandle, content: &str, body: &[u8]) -> Result<String, CoreError> {
+/// Send the text `content` and record it. Returns its id.
+fn send_text(
+    convo: &ConvoHandle,
+    content: &str,
+    in_reply_to: Option<&str>,
+) -> Result<String, CoreError> {
     let (account, convo_id) = (accounts::find(convo.account.as_ref())?, &convo.convo_id);
     // The convo must exist before we encrypt+send. A concurrent delete between
     // this check and the record below is a benign race (the message goes out but
     // isn't kept for a convo the user just removed).
     check_open(&account, convo_id)?;
     check_can_send()?;
-    check_size(body.len(), anonymity::mix_only())?;
-
     let _sending = account.lock_sends();
-    let message_id = send(&account, convo_id, body)?;
+    let timer = timer::current(&account, convo_id);
+    let body = content::encode_text(content, in_reply_to, timer).map_err(CoreError::BadContent)?;
+    check_size(body.len(), anonymity::mix_only())?;
+    let message_id = send(&account, convo_id, &body)?;
 
     // Size, never the text: this file is handed to whoever is diagnosing a run,
     // and the one thing a chat log must not leak is what was said.
@@ -1510,7 +1584,7 @@ fn send_text(convo: &ConvoHandle, content: &str, body: &[u8]) -> Result<String, 
     // the next restart would lose.
     let message = message_store::Message {
         message_id: Some(message_id.clone()),
-        ..chat_message(convo_id, Direction::Sent, ts, body)
+        ..chat_message(convo_id, Direction::Sent, ts, &body)
     };
     account.with_display_mut(|d| {
         mark_sending(d, convo_id, &message_id)?;
@@ -1537,6 +1611,9 @@ pub(crate) fn set_reaction(
             return Err(CoreError::NoMessage);
         }
         let states = message_states(d, convo_id);
+        if states.is_deleted(message_id) {
+            return Err(CoreError::NoMessage);
+        }
         let reactions = states.reactions(Some(message_id));
         Ok(reactions.iter().any(|(e, who)| e == emoji && *who == own))
     })?;
@@ -1595,24 +1672,31 @@ pub(crate) fn send_typed_message(
     content: TypedContent,
 ) -> Result<String, CoreError> {
     let (account, convo_id) = (accounts::find(convo.account.as_ref())?, &convo.convo_id);
-    if content.content_type == reaction::CONTENT_TYPE {
-        return Err(CoreError::BadContent("react with set_reaction".into()));
+    let other_call = match content.content_type.as_str() {
+        reaction::CONTENT_TYPE => Some("react with set_reaction"),
+        revision::EDIT => Some("edit with edit_message"),
+        revision::DELETION => Some("delete with delete_messages"),
+        timer::CONTENT_TYPE => Some("choose with set_disappearing"),
+        _ => None,
+    };
+    if let Some(call) = other_call {
+        return Err(CoreError::BadContent(call.into()));
     }
     let payload = STANDARD
         .decode(&content.payload_base64)
         .map_err(|e| CoreError::BadContent(format!("the payload is not base64: {e}")))?;
-    let body = content::encode(&Typed {
+    let typed = Typed {
         content_type: content.content_type,
         payload,
         fallback: content.fallback.as_deref().and_then(non_empty),
         in_reply_to: content.in_reply_to.as_deref().and_then(non_empty),
-    })
-    .map_err(CoreError::BadContent)?;
+    };
     check_open(&account, convo_id)?;
     check_can_send()?;
-    check_size(body.len(), anonymity::mix_only())?;
-
     let _sending = account.lock_sends();
+    let timer = timer::current(&account, convo_id);
+    let body = content::encode(&typed, timer).map_err(CoreError::BadContent)?;
+    check_size(body.len(), anonymity::mix_only())?;
     let message_id = send(&account, convo_id, &body)?;
     tracing::info!("sent a typed message of {} bytes to {convo_id}", body.len());
 
@@ -1662,13 +1746,29 @@ fn typed_messages(account: &ChatAccount, convo_id: &str, after_seq: i64) -> Vec<
                 return None;
             };
             let from_self = stored.message.direction == Direction::Sent;
-            let message_id = stored.message.message_id.as_deref();
+            let Extras {
+                sent,
+                reactions,
+                revised,
+                disappears,
+            } = extras(
+                account,
+                &states,
+                (Kind::Typed, stored.seq),
+                stored.message.sender_account.as_deref(),
+                stored.message.message_id.as_deref(),
+                from_self.then_some(stored.delivered),
+            );
             Some(TypedMessage {
                 seq: stored.seq,
                 from_self,
-                status: status_of(&states, from_self, message_id, stored.delivered),
-                delivered_to: states.delivered_to(message_id),
-                reactions: reactions_of(account, &states, message_id),
+                delivered: sent.status == "delivered",
+                status: sent.status.to_owned(),
+                delivered_to: sent.delivered_to,
+                reactions,
+                deleted: revised == Some(Revised::Deleted),
+                disappear_after_s: disappears.map_or(0, |d| d.seconds.into()),
+                disappears_at_ms: disappears.and_then(|d| d.at_ms),
                 content_type: typed.content_type,
                 payload_base64: STANDARD.encode(typed.payload),
                 fallback: typed.fallback,
@@ -1676,7 +1776,6 @@ fn typed_messages(account: &ChatAccount, convo_id: &str, after_seq: i64) -> Vec<
                 timestamp_ms: stored.message.timestamp_ms,
                 sender: stored.message.sender_account,
                 message_id: stored.message.message_id,
-                delivered: stored.delivered,
             })
         })
         .collect()
@@ -1850,8 +1949,9 @@ pub(crate) fn record_conversation_started(
 /// `sent_ms` when it was sent, or arrived where that isn't known. A body that
 /// isn't text is recorded apart. No-op for a locally-deleted conversation; an
 /// unknown conversation is created defensively (the preceding
-/// `ConversationStarted` normally creates it first). Called from the event
-/// consumer thread; takes only the display lock.
+/// `ConversationStarted` normally creates it first). What its author made of the
+/// message since, and told first, is applied to it. Called from the event consumer
+/// thread; takes only the display lock.
 pub(crate) fn record_message_received(
     account: &ChatAccount,
     convo_id: &str,
@@ -1884,20 +1984,58 @@ pub(crate) fn record_message_received(
             session.peer = Some(sender.to_owned());
             chat_changed = true;
         }
+        let handle = account.handle(convo_id);
+        let body = content::read(content);
+        let chosen = match &body {
+            Body::Typed(typed) => timer::read(typed),
+            Body::Text(_) => None,
+        };
+        let own = content::timer(content);
+        let revision = match &body {
+            Body::Typed(typed) => Revision::read(typed),
+            Body::Text(_) => None,
+        };
+        // Event consumer has no caller to return to; log a failed write.
+        let waiting = waiting_revision(d, convo_id, message_id, sender);
+        if revision.is_some() || waiting == Some(Waiting::Deletion { is_listed: false }) {
+            let saved = match chat_changed {
+                true => persist_chat(d, convo_id),
+                false => Ok(()),
+            };
+            let recorded = saved.and_then(|()| match &revision {
+                Some(revision) => {
+                    revision::record_received(account, d, convo_id, sender, revision, own)
+                }
+                None => Ok(()),
+            });
+            if let Err(e) = recorded {
+                tracing::error!("recording an inbound edit or deletion failed: {e}");
+            }
+            if peer_learned {
+                crate::emit_conversation_updated(&handle);
+            }
+            return;
+        }
+        let is_deleted = matches!(waiting, Some(Waiting::Deletion { .. }));
+        let content = match &waiting {
+            Some(Waiting::Deletion { .. }) => content::emptied(content),
+            Some(Waiting::Edit(text)) => content::reworded(content, text),
+            None => content.to_vec(),
+        };
         let message = message_store::Message {
             sender_account: Some(sender.to_owned()),
             sender_installation: Some(installation.to_owned()),
             message_id: non_empty(message_id),
-            ..chat_message(convo_id, Direction::Received, ts, content)
+            ..chat_message(convo_id, Direction::Received, ts, &content)
         };
-        let handle = account.handle(convo_id);
-        // Event consumer has no caller to return to; log a failed write.
-        match content::read(content) {
+        let recorded = match content::read(&content) {
             Body::Text(Text { text, .. }) => {
-                if let Err(e) = record_message(d, message, chat_changed) {
-                    tracing::error!("recording an inbound message failed: {e}");
+                let seq = record_message(d, message, chat_changed)
+                    .inspect_err(|e| tracing::error!("recording an inbound message failed: {e}"));
+                if !is_deleted {
+                    crate::emit_message_received(&handle, &text, ts as i64, sender);
                 }
-                crate::emit_message_received(&handle, &text, ts as i64, sender);
+                seq.ok().flatten().map(|seq| (Kind::Text, seq))
             }
             Body::Typed(typed) => match Reaction::read(&typed) {
                 Some(reaction) => {
@@ -1910,17 +2048,67 @@ pub(crate) fn record_message_received(
                     if let Err(e) = recorded {
                         tracing::error!("recording an inbound reaction failed: {e}");
                     }
+                    None
                 }
                 None => match record_typed(d, &message, chat_changed) {
-                    Ok(seq) => crate::emit_typed_message_received(&handle, seq),
-                    Err(e) => tracing::error!("recording an inbound typed message failed: {e}"),
+                    Ok(seq) => {
+                        if !is_deleted {
+                            crate::emit_typed_message_received(&handle, seq);
+                        }
+                        Some((Kind::Typed, seq))
+                    }
+                    Err(e) => {
+                        tracing::error!("recording an inbound typed message failed: {e}");
+                        None
+                    }
                 },
             },
+        };
+        if let (Some(at), Some(waiting)) = (recorded, waiting) {
+            let settled = settle_revision(d, convo_id, message_id, sender, at, &waiting);
+            if let Err(e) = settled {
+                tracing::error!("noting an edit or deletion as made failed: {e}");
+            }
+            crate::emit_message_changed(&handle, message_id);
         }
-        if peer_learned {
+        let chosen = chosen.or(own);
+        let adopted = chosen.is_some_and(|timer| timer::adopt(d, convo_id, timer));
+        if peer_learned || adopted {
             crate::emit_conversation_updated(&handle);
         }
     });
+}
+
+/// What the account at `sender` made of the message `message_id` before it came. A
+/// failed read is logged.
+fn waiting_revision(
+    d: &Display,
+    convo_id: &str,
+    message_id: &str,
+    sender: &str,
+) -> Option<Waiting> {
+    let chat_db = d.chat_db.as_ref()?;
+    persistence::waiting_revision(chat_db, convo_id, message_id, sender)
+        .inspect_err(|e| tracing::error!("reading what became of a message failed: {e}"))
+        .ok()
+        .flatten()
+}
+
+/// Notes that the message recorded at `at` is as `waiting` has it.
+fn settle_revision(
+    d: &Display,
+    convo_id: &str,
+    message_id: &str,
+    sender: &str,
+    (kind, seq): (Kind, i64),
+    waiting: &Waiting,
+) -> Result<(), CoreError> {
+    let chat_db = d.chat_db.as_ref().ok_or(CoreError::NotInit)?;
+    match waiting {
+        Waiting::Edit(_) => persistence::settle_edit(chat_db, convo_id, message_id, sender)?,
+        Waiting::Deletion { .. } => persistence::start_timer(chat_db, kind, seq)?,
+    }
+    Ok(())
 }
 
 /// Surface a group roster change (the client's `ConversationMembersChanged`
@@ -1999,7 +2187,9 @@ pub(crate) fn record_message_failed(
             Some(chat_db) => {
                 let is_news = persistence::mark_failed(chat_db, convo_id, message_id)?;
                 if is_news {
-                    crate::emit_message_failed(&account.handle(convo_id), message_id, reason);
+                    let of = revised_by(d, convo_id, message_id);
+                    let of = of.as_deref().unwrap_or(message_id);
+                    crate::emit_message_failed(&account.handle(convo_id), of, reason);
                 }
                 Ok(is_news)
             }
@@ -2017,15 +2207,26 @@ pub(crate) fn record_message_delivered(account: &ChatAccount, convo_id: &str, me
             return Ok(false);
         }
         let is_news = mark_delivered(d, convo_id, message_id)?;
-        if is_news {
+        if is_news && revised_by(d, convo_id, message_id).is_none() {
             crate::emit_message_delivered(&account.handle(convo_id), message_id);
         }
         Ok(is_news)
     });
 }
 
+/// The message whose edit or deletion went out as `sent_as`. A failed read is
+/// logged.
+fn revised_by(d: &Display, convo_id: &str, sent_as: &str) -> Option<String> {
+    let chat_db = d.chat_db.as_ref()?;
+    persistence::revised_by(chat_db, convo_id, sent_as)
+        .inspect_err(|e| tracing::error!("reading what a message changed failed: {e}"))
+        .ok()
+        .flatten()
+}
+
 /// Records with `mark` that a sent message's status is now `status`, and raises
-/// `message_status_changed` if that is news.
+/// `message_status_changed` if that is news. Of one that was edited or deleted, that
+/// is the status of what told the others.
 fn record_send(
     account: &ChatAccount,
     convo_id: &str,
@@ -2036,7 +2237,14 @@ fn record_send(
     drop(account.lock_sends());
     account.with_display_mut(|d| match mark(d) {
         Ok(true) => {
-            crate::emit_message_status_changed(&account.handle(convo_id), message_id, status)
+            let of = revised_by(d, convo_id, message_id);
+            let of = of.as_deref().unwrap_or(message_id);
+            let states = message_states(d, convo_id);
+            let status = match states.carriers(Some(of)).is_empty() {
+                true => status,
+                false => states.sent(Some(of), false).status,
+            };
+            crate::emit_message_status_changed(&account.handle(convo_id), of, status)
         }
         Ok(false) => {}
         Err(e) => tracing::error!("recording that a message is {status} failed: {e}"),
@@ -2505,12 +2713,15 @@ mod tests {
             d.chat_db = Some(persistence::open(&dir.path().join("chat.db"), KEY).unwrap());
             d.state.chats.insert(CONVO.into(), direct_chat(CONVO));
         });
-        let image = content::encode(&Typed {
-            content_type: "image/webp".into(),
-            payload: vec![0xFF, 0x00],
-            fallback: Some("sent an image".into()),
-            in_reply_to: None,
-        })
+        let image = content::encode(
+            &Typed {
+                content_type: "image/webp".into(),
+                payload: vec![0xFF, 0x00],
+                fallback: Some("sent an image".into()),
+                in_reply_to: None,
+            },
+            None,
+        )
         .unwrap();
 
         record_message_received(

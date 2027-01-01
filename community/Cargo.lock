@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "account-log"
 version = "0.1.0"
-source = "git+https://github.com/marclawclaw/logos-chat.git?rev=ecf3702075f2b15cf27687e26d7215e4a7cb65f0#ecf3702075f2b15cf27687e26d7215e4a7cb65f0"
+source = "git+https://github.com/marclawclaw/logos-chat.git?rev=cf938d10451345b528ad142b92072b73a1b1fd39#cf938d10451345b528ad142b92072b73a1b1fd39"
 dependencies = [
  "crypto",
  "hex",
@@ -63,7 +63,7 @@ dependencies = [
 [[package]]
 name = "crypto"
 version = "0.1.0"
-source = "git+https://github.com/marclawclaw/logos-chat.git?rev=ecf3702075f2b15cf27687e26d7215e4a7cb65f0#ecf3702075f2b15cf27687e26d7215e4a7cb65f0"
+source = "git+https://github.com/marclawclaw/logos-chat.git?rev=cf938d10451345b528ad142b92072b73a1b1fd39#cf938d10451345b528ad142b92072b73a1b1fd39"
 dependencies = [
  "ed25519-dalek",
  "generic-array 1.4.5",

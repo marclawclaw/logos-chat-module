@@ -12,7 +12,7 @@ description = "Runs a chat network of its own: a message node, the contact direc
 [dependencies]
 # The rules an account's log follows, at the rev rust-lib/Cargo.toml pins, so
 # that the directory takes exactly what the clients publish and accept.
-account-log = { git = "https://github.com/marclawclaw/logos-chat.git", package = "account-log", rev = "ecf3702075f2b15cf27687e26d7215e4a7cb65f0" }
+account-log = { git = "https://github.com/marclawclaw/logos-chat.git", package = "account-log", rev = "cf938d10451345b528ad142b92072b73a1b1fd39" }
 base64      = "0.22"
 # Both are in account-log's graph already, so declaring them builds nothing new.
 getrandom   = "0.2"

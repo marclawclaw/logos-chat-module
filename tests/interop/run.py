@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks that this fork and Logos' released chat_module understand each other.
 
-  tests/interop/run.py [check...]     all checks, if none is named: direct typed status replies identities restart group-ours
+  tests/interop/run.py [check...]     all checks, if none is named: direct typed status replies changes identities restart group-ours
                                       group-run group-made-here group-made-there resend
 
 Four people run this fork and one runs Logos' release, each in a logosctl daemon of their own, on a network that only
@@ -237,6 +237,41 @@ def check_replies(ana, ben, lou, noa):
     return f"both ways between two of ours. Logos' release shows {reply[0]!r} and {reaction[0]!r}"
 
 
+def check_changes(ana, ben, lou, noa):
+    """Edited, deleted and disappearing messages."""
+    def has(who, name, **fields):
+        held = [m for m in who.call("get_messages", chat) if m.get("message_id") == name]
+        return held and all(held[0].get(field) == value for field, value in fields.items())
+
+    chat = direct(ana, ben)
+    for one, other in ((ana, ben), (ben, ana)):
+        name = one.message(chat, f"hello from {one.name}")["message_id"]
+        one.call("edit_message", chat, name, f"{one.name} was here")
+        until(f"{other.name} didn't get the edit", 60, lambda: has(other, name, content=f"{one.name} was here", edited=True))
+        one.call("delete_messages", chat, "json:" + json.dumps([name]))
+        until(f"{other.name} didn't get the deletion", 60, lambda: has(other, name, content="", deleted=True))
+    ana.call("set_disappearing", chat, "5")
+    until("ben didn't learn how long messages stay", 60,
+          lambda: any(c["convo_id"] == chat and c["disappear_after_s"] == 5 for c in ben.call("list_conversations")))
+    ana.says(chat, "psst", ben)
+    name = ben.message(chat, "psst")["message_id"]
+    until("ana's own message stays", 60, lambda: not has(ana, name))
+    if not has(ben, name, disappear_after_s=5):
+        raise Failed("ben's copy went before he read it")
+    ben.call("mark_read", chat, "json:" + json.dumps([name]))
+    until("the message stays with ben", 60, lambda: not has(ben, name))
+
+    chat = direct(ana, lou)
+    name = ana.message(chat, "hello from ana")["message_id"]
+    ana.call("edit_message", chat, name, "ana was here")
+    edit = until("lou has nothing of the edit", 60, lambda: lou.texts(chat)[1:])
+    ana.call("delete_messages", chat, "json:" + json.dumps([name]))
+    deletion = until("lou has nothing of the deletion", 60, lambda: lou.texts(chat)[2:])
+    if "hello from ana" not in lou.texts(chat):
+        raise Failed("the release lost the message, so the README is wrong")
+    return f"both ways between two of ours. Logos' release keeps the message, and shows {edit[0]!r} and {deletion[0]!r}"
+
+
 def check_group_run(ana, ben, noa, kim):
     SOON = 420
     names = lambda *people: "json:" + json.dumps([p.address for p in people])
@@ -404,6 +439,7 @@ CHECKS = {
     "typed": check_typed,
     "status": check_status,
     "replies": check_replies,
+    "changes": check_changes,
     "identities": check_identities,
     "restart": check_restart,
     "group-ours": lambda ana, ben, lou, noa: group(ana, ben, "ours"),

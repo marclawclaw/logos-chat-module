@@ -11,7 +11,7 @@
 ;
 ; The record types below are the contract's source of truth for wire shapes.
 module phi_chat_module {
-  version "0.4.1"
+  version "0.5.0"
   description "Chat module for Logos: e2e-encrypted conversations over delivery_module."
   category "chat"
   depends [delivery_module]
@@ -79,6 +79,9 @@ module phi_chat_module {
     ; that sends to them or changes them fails. An invite back into the group
     ; clears it, and the conversation goes on.
     left: bool
+    ; How long messages sent from now on stay, in seconds, 0 for good (see
+    ; set_disappearing).
+    disappear_after_s: int
   }
   type Reaction {
     emoji: tstr
@@ -88,9 +91,13 @@ module phi_chat_module {
     from_self: bool
   }
   type Message {
+    ; Grows with every text an account records, whatever its conversation, and
+    ; never names another one of that account's.
+    seq: int
     ; True for a message this installation sent, false for one it received.
     from_self: bool
-    ; The message text, decrypted.
+    ; The message text, decrypted. As its author last edited it, and empty once they
+    ; deleted it.
     content: tstr
     ; When the message was sent (own messages) or recorded (received ones), in
     ; milliseconds since the Unix epoch. One that was fetched from the network
@@ -116,8 +123,9 @@ module phi_chat_module {
     ; learned what became of it. "sent" is not a failure to deliver: it says that
     ; nobody has confirmed the message yet. A "failed" one can have arrived all
     ; the same, and can still become "sent" or "delivered", since groups and
-    ; DirectV2 conversations also try again by themselves. Empty on received
-    ; messages.
+    ; DirectV2 conversations also try again by themselves. Of a message that was
+    ; edited or deleted here, delivered, status and delivered_to are about what told
+    ; the others so. Empty on received messages.
     status: tstr
     ; The accounts known to have received the message, by address: the peer of a
     ; direct conversation once status is "delivered". Empty for a group, where
@@ -128,11 +136,25 @@ module phi_chat_module {
     ? in_reply_to: tstr
     ; The reactions on the message that are set, the oldest first.
     reactions: [Reaction]
+    ; True once its author edited it (see edit_message).
+    edited: bool
+    ; True once its author deleted it (see delete_messages). in_reply_to is absent
+    ; and reactions empty then.
+    deleted: bool
+    ; How long the message stays once it is read, or once it was sent, in seconds.
+    ; 0 for one that stays for good.
+    disappear_after_s: int
+    ; When it goes, in milliseconds since the Unix epoch. Absent until that is known:
+    ; a received message's time starts with mark_read, one's own when the network took
+    ; it. The module erases it then, within about a second, and raises
+    ; messages_disappeared.
+    ? disappears_at_ms: int
   }
   type TypedContent {
     ; The media type of the payload, such as "image/webp". Not "text/plain",
-    ; which goes through send_message, nor "text/x-reaction", which goes through
-    ; set_reaction.
+    ; which goes through send_message, nor what set_reaction, edit_message,
+    ; delete_messages and set_disappearing send: "text/x-reaction", "text/x-edit",
+    ; "text/x-deletion" and "text/x-disappearing".
     content_type: tstr
     ; The payload, in standard base64. With the other fields it may take up
     ; 100,000 bytes, or 16 KiB with anonymity "required". At "preferred",
@@ -164,6 +186,10 @@ module phi_chat_module {
     status: tstr
     delivered_to: [tstr]
     reactions: [Reaction]
+    ; Once it is true, payload_base64 is empty and fallback absent too.
+    deleted: bool
+    disappear_after_s: int
+    ? disappears_at_ms: int
   }
   type Status {
     ; How many conversations the accounts here currently hold, together.
@@ -653,6 +679,52 @@ module phi_chat_module {
   ; arrived is not reported; one that delivery gave up on is only in the log, and
   ; shows here all the same.
   method set_reaction(convo_id: tstr, message_id: tstr, emoji: tstr, on: bool) -> result
+  ; Give a text that the account here wrote other words, here and for everybody, and
+  ; raise message_changed. Fails for a message of somebody else, one that get_messages
+  ; doesn't list, one that is deleted, one that is "sending" or "failed", and one that
+  ; shares its id with another, as can happen in a DirectV1 conversation; for an empty
+  ; content, and as send_message does. Does nothing and succeeds when it has these
+  ; words already. The last edit counts, in whatever order they arrive.
+  ;
+  ; It sends a message of the content type "text/x-edit", which is this module's own.
+  ; Whoever runs something else keeps the first words: Logos' released chat_module adds
+  ; a line of garbled text, and an app that knows the envelope alone one with "Edited:"
+  ; and the new words. Somebody who joined a group after the message gets nothing of
+  ; either.
+  method edit_message(convo_id: tstr, message_id: tstr, content: tstr) -> result
+  ; Delete messages that the account here wrote, texts or typed ones, here and for
+  ; everybody. The first stays listed, empty and deleted, in place of them all, as for
+  ; the parts of an album, and the others are listed no longer. Raises message_changed
+  ; for each. What is deleted here is erased from this module's storage, as it is from
+  ; that of everybody who runs this module; what they copied before, or what another
+  ; app holds, stays. Nothing brings a deleted message back. Fails, deleting nothing,
+  ; where one of them is as edit_message refuses it, except that it takes "sending" and
+  ; "failed" ones, and skips those that are deleted already.
+  ;
+  ; It sends a message of the content type "text/x-deletion", which is this module's own,
+  ; and another one for every 14 messages beyond the first 15. Whoever runs something else
+  ; keeps the messages: Logos' released chat_module adds a line of garbled text, and an app
+  ; that knows the envelope alone one that says "Deleted a message".
+  method delete_messages(convo_id: tstr, message_ids: [tstr]) -> result
+  ; Choose how long messages sent to the conversation from now on stay, for everybody in
+  ; it: seconds after they were read, each installation going by its own reader, and for
+  ; one's own after the network took them. 0 lets them stay for good. Anybody in the
+  ; conversation may, and the last choice counts. Raises conversation_updated. The choice
+  ; is listed by get_typed_messages as a message of the content type
+  ; "text/x-disappearing", whose payload is JSON with seconds and at, a time in
+  ; milliseconds since the Unix epoch. Fails for more than a year, and as send_message
+  ; does. Does nothing and succeeds when it is as asked already.
+  ;
+  ; Messages that disappear travel in the chat core's envelope, in which this module's
+  ; fork has a field for it. Logos' released chat_module shows its user each such text
+  ; inside a line of garbled characters. An app that isn't this module, or an earlier
+  ; version of it, keeps them, and nothing keeps a reader from copying one in time.
+  ; Whoever joins a group learns of the choice with the next message.
+  method set_disappearing(convo_id: tstr, seconds: int) -> result
+  ; Say that the account here read these received messages, which starts the time of those
+  ; that disappear. Nobody else learns of it. Ignores ids it doesn't know. Fails before
+  ; init and for an account that isn't here.
+  method mark_read(convo_id: tstr, message_ids: [tstr]) -> result
   ; Send a message of this installation again, one whose status is "failed" or
   ; "sent". The same bytes go out under the same id, so nobody sees it twice,
   ; whether or not it arrived the first time. The status is "sending" again, and
@@ -661,7 +733,8 @@ module phi_chat_module {
   ; was delivered, and for one that the others could no longer read: in a direct
   ; DirectV1 conversation one that is not among the last 32 sent, and in a group
   ; one from before its members or details changed. Such a message can only be
-  ; sent anew, and whoever did get the first sees it twice.
+  ; sent anew, and whoever did get the first sees it twice. Of a message that was
+  ; edited or deleted here it sends again what told the others so.
   method resend_message(convo_id: tstr, message_id: tstr) -> result
   ; Like send_message, for content that isn't text. Returns the message's id. It
   ; is kept apart from the text: get_typed_messages reads it, and get_messages,
@@ -708,6 +781,14 @@ module phi_chat_module {
   ; reaction back. get_messages or get_typed_messages has its reactions, once it
   ; lists the message: a reaction can arrive before it.
   event reactions_changed(convo_id: tstr, message_id: tstr)
+  ; Its author, perhaps the account here, edited the message message_id or deleted it.
+  ; get_messages or get_typed_messages has it as it is now, or no longer lists it. A
+  ; message whose edit or deletion arrived before it raises this on arrival, and one
+  ; that is deleted then raises no message_received or typed_message_received.
+  event message_changed(convo_id: tstr, message_id: tstr)
+  ; Messages of the conversation disappeared, as their time was up. Ask get_messages and
+  ; get_typed_messages for what is left.
+  event messages_disappeared(convo_id: tstr)
   ; Delivery gave up on a message this installation sent, before it reached the
   ; network as far as delivery can tell. Through the mix network delivery waits
   ; for an answer, so a message whose answer alone is lost is reported here and
@@ -732,7 +813,8 @@ module phi_chat_module {
   ; What list_conversations says of a conversation changed: a nickname was set, a
   ; direct conversation's peer was learned, an invite back into a history_only
   ; conversation cleared the flag, somebody changed a group's name, description,
-  ; admins or invite policy, or the account is out of the group or back in it. Also
+  ; admins or invite policy, somebody chose how long messages stay, or the account is out
+  ; of the group or back in it. Also
   ; raised when a member was invited here or a change to a group asked for. Re-read
   ; the conversation, and for a group list_group_members, which has the roles, and
   ; list_pending_group_changes.

@@ -57,8 +57,10 @@ mod persistence;
 mod privacy;
 mod reaction;
 mod reports;
+mod revision;
 mod routes;
 mod status;
+mod timer;
 
 use serde_json::Value;
 
@@ -394,6 +396,29 @@ impl ChatModule for ChatModuleImpl {
         actions::set_reaction(&convo_id.into(), &message_id, &emoji, on)
             .map(|()| Value::Null)
             .map_err(|e| e.to_string())
+    }
+
+    fn edit_message(
+        &mut self,
+        convo_id: String,
+        message_id: String,
+        content: String,
+    ) -> Result<Value, String> {
+        done(revision::edit(&convo_id.into(), &message_id, &content))
+    }
+
+    fn delete_messages(&mut self, convo_id: String, message_ids: Value) -> Result<Value, String> {
+        let ids: Vec<String> = serde_json::from_value(message_ids).map_err(|e| e.to_string())?;
+        done(revision::delete(&convo_id.into(), &ids))
+    }
+
+    fn set_disappearing(&mut self, convo_id: String, seconds: i64) -> Result<Value, String> {
+        done(timer::choose(&convo_id.into(), seconds))
+    }
+
+    fn mark_read(&mut self, convo_id: String, message_ids: Value) -> Result<Value, String> {
+        let ids: Vec<String> = serde_json::from_value(message_ids).map_err(|e| e.to_string())?;
+        done(timer::start(&convo_id.into(), &ids))
     }
 
     fn resend_message(&mut self, convo_id: String, message_id: String) -> Result<Value, String> {

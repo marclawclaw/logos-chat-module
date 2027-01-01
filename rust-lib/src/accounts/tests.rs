@@ -27,6 +27,8 @@ use crate::anonymity::{self, Anonymity};
 use crate::delivery::{delivery_info, Answer};
 use crate::group;
 use crate::mix_parts;
+use crate::revision;
+use crate::timer;
 use crate::{Conversation, Message, TypedContent};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -1443,6 +1445,267 @@ fn replies_and_reactions_go_both_ways_and_outlive_a_restart() {
     assert_eq!(reply.in_reply_to, Some(id_of(&rayas, "ahoy")));
 }
 
+// ── Edited, deleted, disappeared ─────────────────────────────────────────────
+
+fn edit(convo: &str, message_id: &str, text: &str) -> Result<(), CoreError> {
+    revision::edit(&convo.to_owned().into(), message_id, text)
+}
+
+fn delete(convo: &str, message_ids: &[&str]) -> Result<(), CoreError> {
+    let ids: Vec<String> = message_ids.iter().map(|id| (*id).to_owned()).collect();
+    revision::delete(&convo.to_owned().into(), &ids)
+}
+
+fn by_id(convo: &str, message_id: &str) -> Option<Message> {
+    let mut messages = messages(convo).into_iter();
+    messages.find(|m| m.message_id.as_deref() == Some(message_id))
+}
+
+/// The ids of `message_changed` in `convo`, as they came.
+fn changes_raised(convo: &str) -> Vec<String> {
+    let events = events_of("message_changed", convo).into_iter();
+    events
+        .map(|args| args[1].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn image(of: &str) -> TypedContent {
+    TypedContent {
+        content_type: "image/webp".into(),
+        payload_base64: STANDARD.encode(of),
+        fallback: Some("sent an image".into()),
+        in_reply_to: None,
+    }
+}
+
+#[test]
+fn an_edit_and_a_deletion_reach_everybody_and_outlive_a_restart() {
+    let instance = Instance::new();
+    let (saros, rayas, edited, deleted) = {
+        let running = instance.start();
+        let saro = actions::get_address();
+        let raya = create(&running.wiring, "", false).unwrap();
+        let (saros, rayas) = talk(&saro, &raya);
+        let answered = id_of(&saros, "hi there");
+        let as_saro = || ConvoHandle::from(saros.clone());
+        let edited = send_reply(&as_saro(), "see you at nin", &answered).unwrap();
+        let deleted = id_of(&saros, "ahoy");
+        wait_for_status(&saros, "see you at nin", "sent");
+        wait_for("the reply", || by_id(&rayas, &edited));
+        set_reaction(&rayas.clone().into(), &deleted, "+1", true).unwrap();
+
+        // Each of the two that are not the author is told no.
+        let not_theirs = "the message cannot be changed: somebody else wrote it";
+        assert_eq!(refusal(edit(&rayas, &edited, "ha")), not_theirs);
+        assert_eq!(refusal(delete(&rayas, &[&edited])), not_theirs);
+
+        edit(&saros, &edited, "see you at ten").unwrap();
+        edit(&saros, &edited, "see you at nine").unwrap();
+        // Nothing new.
+        edit(&saros, &edited, "see you at nine").unwrap();
+        delete(&saros, &[&deleted]).unwrap();
+
+        wait_for("the deletion", || {
+            by_id(&rayas, &deleted)?.deleted.then_some(())
+        });
+        for handle in [&saros, &rayas] {
+            let now = by_id(handle, &edited).unwrap();
+            assert_eq!(now.content, "see you at nine");
+            assert_eq!(now.in_reply_to.as_ref(), Some(&answered));
+            assert!(now.edited && !now.deleted);
+            let gone = by_id(handle, &deleted).unwrap();
+            assert_eq!((gone.content.as_str(), gone.edited), ("", false));
+            assert!(gone.reactions.is_empty());
+            assert_eq!(messages(handle).len(), 3, "neither is a message");
+            assert!(get_typed_messages(&handle.clone().into(), 0).is_empty());
+            let expected = [&edited, &edited, &deleted].map(Clone::clone);
+            assert_eq!(changes_raised(handle), expected);
+        }
+        let gone = "the message cannot be changed: it is deleted";
+        assert_eq!(refusal(edit(&saros, &deleted, "ahoy")), gone);
+        assert!(set_reaction(&rayas.clone().into(), &deleted, "+1", true).is_err());
+        delete(&saros, &[&deleted]).unwrap();
+        (saros, rayas, edited, deleted)
+    };
+
+    let _running = instance.start();
+
+    for handle in [&saros, &rayas] {
+        assert_eq!(by_id(handle, &edited).unwrap().content, "see you at nine");
+        assert!(by_id(handle, &deleted).unwrap().deleted);
+    }
+}
+
+/// As an album is, whose first picture stands for it.
+#[test]
+fn messages_deleted_together_leave_one_behind() {
+    let instance = Instance::new();
+    let running = instance.start();
+    let raya = create(&running.wiring, "", false).unwrap();
+    let (saros, rayas) = talk(&actions::get_address(), &raya);
+    let as_saro = ConvoHandle::from(saros.clone());
+    // More than one deletion names.
+    let ids: Vec<String> = (0..revision::MAX_ALSO + 3)
+        .map(|n| send_typed_message(&as_saro, image(&n.to_string())).unwrap())
+        .collect();
+    let kept = send_typed_message(&as_saro, image("kept")).unwrap();
+    let typed = |handle: &str| get_typed_messages(&handle.to_owned().into(), 0);
+    wait_for("the pictures", || {
+        (typed(&rayas).len() == ids.len() + 1).then_some(())
+    });
+
+    delete(&saros, &ids.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+
+    for handle in [&saros, &rayas] {
+        wait_for("the deletion", || (typed(handle).len() == 2).then_some(()));
+        let left = typed(handle);
+        assert_eq!(left[0].message_id.as_ref(), Some(&ids[0]));
+        assert!(left[0].deleted && left[0].payload_base64.is_empty());
+        assert_eq!(left[0].content_type, "image/webp");
+        assert_eq!(left[0].fallback, None);
+        assert_eq!(left[1].message_id.as_ref(), Some(&kept));
+        assert!(!left[1].deleted);
+        assert_eq!(changes_raised(handle), ids);
+    }
+}
+
+#[test]
+fn an_edit_that_went_nowhere_is_sent_again() {
+    let instance = Instance::new();
+    let running = instance.start();
+    let raya = instance.peer();
+    let convo = meet(&raya);
+    let id = id_of(&convo, "ahoy");
+    wait_for_status(&convo, "ahoy", "delivered");
+    running.refusing.store(true, Ordering::SeqCst);
+
+    edit(&convo, &id, "ahoy!").unwrap();
+
+    wait_for_status(&convo, "ahoy!", "failed");
+    assert!(events_of("message_failed", &convo)
+        .iter()
+        .any(|args| args[1] == id));
+    assert_eq!(raya.heard(&convo), ["ahoy"]);
+
+    running.refusing.store(false, Ordering::SeqCst);
+    resend_message(&convo.clone().into(), &id).unwrap();
+
+    wait_for("the edit", || {
+        (raya.heard(&convo) == ["ahoy!"]).then_some(())
+    });
+    raya.send(&convo, "oh, ahoy!");
+    wait_for_status(&convo, "ahoy!", "delivered");
+    let refused = refusal(resend_message(&convo.clone().into(), &id));
+    assert!(refused.contains("has arrived"), "{refused}");
+
+    running.refusing.store(true, Ordering::SeqCst);
+    send(&convo, "lost");
+    let lost = id_of(&convo, "lost");
+    wait_for_status(&convo, "lost", "failed");
+    assert!(refusal(edit(&convo, &lost, "found")).contains("was not sent"));
+}
+
+fn set_disappearing(convo: &str, seconds: i64) {
+    timer::choose(&convo.to_owned().into(), seconds).unwrap();
+}
+
+fn mark_read(convo: &str, message_id: &str) {
+    timer::start(&convo.to_owned().into(), &[message_id.to_owned()]).unwrap();
+}
+
+#[test]
+fn messages_disappear_on_both_sides_once_they_were_read() {
+    let instance = Instance::new();
+    let (saros, rayas, unread) = {
+        let running = instance.start();
+        let raya = create(&running.wiring, "", false).unwrap();
+        let (saros, rayas) = talk(&actions::get_address(), &raya);
+        let choice = |handle: &str| conversation(handle).unwrap().disappear_after_s;
+        assert_eq!(choice(&saros), 0);
+
+        set_disappearing(&saros, 2);
+
+        wait_for("the choice", || (choice(&rayas) == 2).then_some(()));
+        assert!(raised("conversation_updated", &rayas));
+        for handle in [&saros, &rayas] {
+            let told = get_typed_messages(&handle.clone().into(), 0);
+            assert_eq!(told.len(), 1, "who chose it is told once");
+            assert_eq!(told[0].disappear_after_s, 0);
+        }
+
+        send(&saros, "psst");
+        let id = id_of(&saros, "psst");
+        send_typed_message(&saros.clone().into(), image("secret")).unwrap();
+        let received = wait_for("psst", || by_id(&rayas, &id));
+        assert_eq!(received.content, "psst");
+        assert_eq!(
+            (received.disappear_after_s, received.disappears_at_ms),
+            (2, None)
+        );
+        wait_for("one's own to go", || {
+            by_id(&saros, &id).is_none().then_some(())
+        });
+        wait_for("one's own picture to go", || {
+            (get_typed_messages(&saros.clone().into(), 0).len() == 1).then_some(())
+        });
+        assert!(raised("messages_disappeared", &saros));
+        assert!(!raised("messages_disappeared", &rayas));
+        assert!(by_id(&rayas, &id).is_some(), "nobody read it there");
+
+        mark_read(&rayas, &id);
+        assert!(by_id(&rayas, &id).unwrap().disappears_at_ms.is_some());
+        wait_for("it to go", || by_id(&rayas, &id).is_none().then_some(()));
+        assert!(raised("messages_disappeared", &rayas));
+        // What was there before stays, and so does what comes once it is off again.
+        assert_eq!(messages(&rayas).len(), 2);
+
+        send(&saros, "read and left");
+        let unread = id_of(&saros, "read and left");
+        wait_for("the last one", || by_id(&rayas, &unread));
+        set_disappearing(&rayas, 0);
+        wait_for("the second choice", || (choice(&saros) == 0).then_some(()));
+        send(&saros, "to stay");
+        assert_eq!(
+            by_id(&saros, &id_of(&saros, "to stay"))
+                .unwrap()
+                .disappear_after_s,
+            0
+        );
+        mark_read(&rayas, &unread);
+        (saros, rayas, unread)
+    };
+    thread::sleep(Duration::from_secs(2));
+
+    let _running = instance.start();
+
+    assert!(
+        by_id(&rayas, &unread).is_none(),
+        "its time was up meanwhile"
+    );
+    assert_eq!(conversation(&saros).unwrap().disappear_after_s, 0);
+    assert_eq!(conversation(&rayas).unwrap().message_count, 3);
+}
+
+/// Somebody who wasn't there learns it with the first message.
+#[test]
+fn whoever_joins_later_learns_how_long_messages_stay() {
+    let instance = Instance::new();
+    let running = instance.start();
+    let raya = create(&running.wiring, "", false).unwrap();
+    let (saros, _) = talk(&actions::get_address(), &raya);
+    set_disappearing(&saros, 3_600);
+    let pax = create(&running.wiring, "", false).unwrap();
+    let group = group_of("sailing", &[&raya]);
+    set_disappearing(&group, 60);
+    group::add_members(&group.clone().into(), &[&pax]).unwrap();
+    let paxs = wait_for("the invite", || conversation_of(&pax)).convo_id;
+    assert_eq!(conversation(&paxs).unwrap().disappear_after_s, 0);
+
+    hear_each_other(&group, &paxs, "welcome");
+
+    assert_eq!(conversation(&paxs).unwrap().disappear_after_s, 60);
+}
+
 // ── Running a group ──────────────────────────────────────────────────────────
 
 fn conversation(handle: &str) -> Option<Conversation> {
@@ -1605,13 +1868,15 @@ fn an_admin_runs_a_group() {
         wait_for_roster(handle, &[(&saro, "admin"), (&raya, "admin")]);
         assert!(raised("members_changed", handle));
     }
+    wait_for("the end to be recorded", || {
+        raised("conversation_status_changed", &paxs).then_some(())
+    });
     let over = conversation(&paxs).unwrap();
     assert_eq!(over.name.as_deref(), Some("sailing"));
     assert_eq!(
         (&*over.own_role, over.left, over.history_only),
         ("", false, false)
     );
-    assert!(raised("conversation_status_changed", &paxs));
     assert_eq!(messages(&paxs).len(), 2);
     let removed = "you were removed from this group";
     assert_eq!(refusal(send_message(&as_pax, "hello?")), removed);
