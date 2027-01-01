@@ -36,14 +36,16 @@
 //!
 //! Security. `chat.db`, which `init` opens for the chat list and its messages,
 //! is keyed from the host-assigned instance persistence path: obfuscated, not
-//! protected. Passphrase UX is planned.
+//! protected. Only a backup (see [`backup`]) is under a passphrase of the user's.
 
 mod accounts;
 mod actions;
 mod anonymity;
+mod backup;
 mod catch_up;
 mod content;
 mod delivery;
+mod devices;
 mod display_name;
 mod group;
 mod inbound;
@@ -61,6 +63,8 @@ mod revision;
 mod routes;
 mod status;
 mod timer;
+
+use std::path::Path;
 
 use serde_json::Value;
 
@@ -229,6 +233,36 @@ impl ChatModule for ChatModuleImpl {
             .and_then(|account| actions::set_display_name(&account, &display_name))
             .map(|()| Value::Null)
             .map_err(|e| e.to_string())
+    }
+
+    fn list_devices(&mut self, account: String) -> Vec<Device> {
+        devices::list(&account)
+    }
+
+    fn remove_device(&mut self, account: String, device: String) -> Result<Value, String> {
+        done(accounts::find_named(&account).and_then(|account| devices::remove(&account, &device)))
+    }
+
+    fn rejoin_account(&mut self, account: String) -> Result<Value, String> {
+        with_wiring(|wiring| accounts::rejoin(wiring, &account)).map(|()| Value::Null)
+    }
+
+    fn save_backup(
+        &mut self,
+        account: String,
+        path: String,
+        passphrase: String,
+    ) -> Result<Value, String> {
+        done(accounts::save_backup(
+            &account,
+            Path::new(&path),
+            &passphrase,
+        ))
+    }
+
+    fn restore_backup(&mut self, path: String, passphrase: String) -> Result<Value, String> {
+        with_wiring(|wiring| accounts::restore_backup(wiring, Path::new(&path), &passphrase))
+            .map(Value::String)
     }
 
     fn create_conversation(&mut self, peer_address: String) -> Result<Value, String> {

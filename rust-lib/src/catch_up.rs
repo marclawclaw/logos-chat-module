@@ -28,6 +28,7 @@ use crate::delivery::{
     StoredMessage,
 };
 use crate::delivery_module::MessageReceivedEvent;
+use crate::devices::Watch;
 use crate::inbound::Consumer;
 use crate::module::now_ms;
 use crate::persistence;
@@ -188,6 +189,7 @@ impl CatchUp {
         let mut retry_at = None;
         let mut saved_at = Instant::now();
         let mut last_failure = String::new();
+        let mut watch = Watch::default();
         while !self.publisher.subscriber.subscribes.is_closed() {
             let live = self.live.get();
             let now = Instant::now();
@@ -232,6 +234,10 @@ impl CatchUp {
             }
             if live.online {
                 self.publisher.invite_again();
+                // A temporary account runs nowhere else.
+                if self.account.home.dir().is_some() {
+                    watch.look(&self.account);
+                }
             }
             thread::sleep(POLL_INTERVAL);
         }
