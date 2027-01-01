@@ -1,5 +1,5 @@
 {
-  description = "Logos Chat Module";
+  description = "φ Chat Module, marclawclaw's fork of Logos Chat Module";
 
   # Pull pre-built artifacts (delivery module, liblogosdelivery, …) from the
   # self-hosted Logos Attic cache, for local builds too — CI configures its
@@ -55,10 +55,10 @@
       packages = forAllTargets (system:
         let m = (module system).packages.${system};
         in m // {
-          # CI builds `.#chat_module`; alias it to the plugin package. The full
+          # CI builds `.#phi_chat_module`; alias it to the plugin package. The full
           # set `m` (default, install, lidl, …) is exposed too, so the UI module
           # can consume chat_module's published .lidl contract.
-          chat_module = m.default;
+          phi_chat_module = m.default;
 
           # Re-export the matching delivery package for every target, including
           # Windows, so the two modules can be installed together.

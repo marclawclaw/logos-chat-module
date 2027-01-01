@@ -9,7 +9,7 @@ import os
 import subprocess
 import sys
 
-project = 'Logos Chat Module'
+project = 'φ Chat Module'
 copyright = '2026, Institute of Free Technology'
 author = 'Institute of Free Technology'
 
@@ -73,7 +73,7 @@ html_theme_options = {
   "icon_links": [
     {
       "name": "GitHub",
-      "url": "https://github.com/logos-co/logos-chat-module",
+      "url": "https://github.com/marclawclaw/logos-chat-module",
       "icon": "fa-brands fa-github",
     }
   ],
@@ -84,7 +84,7 @@ html_theme_options = {
    "switcher": {
         "json_url": os.environ.get(
             "SWITCHER_JSON_URL",
-            "https://logos-co.github.io/logos-chat-module/switcher.json"),
+            "https://marclawclaw.github.io/logos-chat-module/switcher.json"),
         "version_match": version,
     },
    "navbar_end": ["version-switcher", "navbar-icon-links"],

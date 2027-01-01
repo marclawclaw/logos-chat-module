@@ -24,9 +24,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use message_store::{Direction, Message, MessageStore};
+use message_store::{Direction, Message, MessageStore, StoredMessage};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+
+use crate::content;
 
 /// The module's own tables. A change to them is a new migration appended here.
 /// A database's `user_version` is how many of them it has run.
@@ -35,6 +37,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/002_protocol.sql"),
     include_str!("migrations/003_drop_settings.sql"),
     include_str!("migrations/004_account.sql"),
+    include_str!("migrations/005_typed_messages.sql"),
 ];
 
 /// Why `chat.db` did not open.
@@ -61,7 +64,7 @@ pub(crate) struct DisplayMessage {
     pub timestamp_ms: u64,
     /// Sender's account address; `None` on messages this installation sent.
     pub sender: Option<String>,
-    /// libchat's id for a message this installation sent.
+    /// libchat's id for the message.
     pub message_id: Option<String>,
     /// Another member received this sent message.
     pub delivered: bool,
@@ -247,10 +250,78 @@ pub(crate) fn record_message(
     tx.commit()
 }
 
+/// Record a typed message, and write its chat's row when `session` is given, in
+/// one transaction. Returns its `seq`.
+pub(crate) fn record_typed(
+    conn: &mut Connection,
+    session: Option<&ChatSession>,
+    message: &Message,
+) -> rusqlite::Result<i64> {
+    let tx = conn.transaction()?;
+    if let Some(session) = session {
+        save_chat(&tx, session)?;
+    }
+    tx.execute(
+        "INSERT INTO typed_messages (chat_id, convo_id, from_self, sender_account,
+             sender_installation, message_id, timestamp_ms, content)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            message.chat_id,
+            message.convo_id,
+            message.direction == Direction::Sent,
+            message.sender_account,
+            message.sender_installation,
+            message.message_id,
+            message.timestamp_ms,
+            message.content,
+        ],
+    )?;
+    let seq = tx.last_insert_rowid();
+    tx.commit()?;
+    Ok(seq)
+}
+
+/// Up to `limit` typed messages of a chat whose `seq` is above `after`, oldest
+/// first.
+pub(crate) fn typed_messages(
+    conn: &Connection,
+    chat_id: &str,
+    after: i64,
+    limit: usize,
+) -> rusqlite::Result<Vec<StoredMessage>> {
+    conn.prepare(
+        "SELECT seq, chat_id, convo_id, from_self, sender_account, sender_installation,
+                message_id, timestamp_ms, content, delivered
+         FROM typed_messages WHERE chat_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+    )?
+    .query_map(params![chat_id, after, limit], |row| {
+        Ok(StoredMessage {
+            seq: row.get(0)?,
+            message: Message {
+                chat_id: row.get(1)?,
+                convo_id: row.get(2)?,
+                direction: if row.get(3)? {
+                    Direction::Sent
+                } else {
+                    Direction::Received
+                },
+                sender_account: row.get(4)?,
+                sender_installation: row.get(5)?,
+                message_id: row.get(6)?,
+                timestamp_ms: row.get(7)?,
+                content: row.get(8)?,
+            },
+            delivered: row.get(9)?,
+        })
+    })?
+    .collect()
+}
+
 /// Delete a chat and its messages, and keep its tombstone, in one transaction.
 pub(crate) fn delete_chat(conn: &mut Connection, chat_id: &str) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     MessageStore::new(&tx).delete_chat(chat_id)?;
+    tx.execute("DELETE FROM typed_messages WHERE chat_id = ?1", [chat_id])?;
     tx.execute("DELETE FROM chats WHERE chat_id = ?1", [chat_id])?;
     tx.execute(
         "INSERT OR IGNORE INTO deleted_chats (chat_id) VALUES (?1)",
@@ -279,14 +350,19 @@ pub(crate) fn mark_delivered(
     convo_id: &str,
     message_id: &str,
 ) -> rusqlite::Result<bool> {
-    MessageStore::new(conn).mark_delivered(convo_id, message_id)
+    let typed = conn.execute(
+        "UPDATE typed_messages SET delivered = 1
+         WHERE convo_id = ?1 AND message_id = ?2 AND from_self = 1 AND delivered = 0",
+        [convo_id, message_id],
+    )?;
+    Ok(MessageStore::new(conn).mark_delivered(convo_id, message_id)? || typed > 0)
 }
 
 /// A stored message as `get_messages` shows it, its sender named by account.
 pub(crate) fn display_message(message: Message, delivered: bool) -> DisplayMessage {
     DisplayMessage {
         from_self: message.direction == Direction::Sent,
-        content: String::from_utf8_lossy(&message.content).into_owned(),
+        content: content::text(&message.content),
         timestamp_ms: message.timestamp_ms as u64,
         sender: message.sender_account,
         message_id: message.message_id,
@@ -473,6 +549,44 @@ mod tests {
             .messages("direct", None, 10)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn typed_messages_read_back_apart_from_the_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.db");
+        let direct = chat("direct", ConversationKind::Direct);
+        {
+            let mut conn = open(&path, KEY).unwrap();
+            record_message(&mut conn, Some(&direct), &message("direct", "hi saro")).unwrap();
+            let sent = Message {
+                direction: Direction::Sent,
+                message_id: Some("m1".into()),
+                ..message("direct", "one")
+            };
+            record_typed(&mut conn, None, &sent).unwrap();
+            record_typed(&mut conn, None, &message("direct", "two")).unwrap();
+            record_typed(&mut conn, None, &message("other", "elsewhere")).unwrap();
+            assert!(mark_delivered(&conn, "direct", "m1").unwrap());
+            assert!(!mark_delivered(&conn, "direct", "m1").unwrap());
+        }
+
+        let mut conn = open(&path, KEY).unwrap();
+        let page = |conn: &Connection, after, limit| -> Vec<(i64, Vec<u8>, bool)> {
+            typed_messages(conn, "direct", after, limit)
+                .unwrap()
+                .into_iter()
+                .map(|m| (m.seq, m.message.content, m.delivered))
+                .collect()
+        };
+        let first = page(&conn, 0, 1);
+        assert_eq!(first, [(1, b"one".to_vec(), true)]);
+        assert_eq!(page(&conn, 1, 10), [(2, b"two".to_vec(), false)]);
+        assert_eq!(load_state(&conn).unwrap().chats["direct"].messages.len(), 1);
+
+        delete_chat(&mut conn, "direct").unwrap();
+        assert!(page(&conn, 0, 10).is_empty());
+        assert_eq!(typed_messages(&conn, "other", 0, 10).unwrap().len(), 1);
     }
 
     #[test]

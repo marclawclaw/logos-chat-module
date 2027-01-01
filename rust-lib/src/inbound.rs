@@ -381,6 +381,7 @@ fn run_events(events: Receiver<Event>, subscribes: Subscribes) {
                 convo_id,
                 content,
                 sender,
+                message_id,
                 ..
             } => {
                 // The client delivers only senders their account's log vouches for.
@@ -389,6 +390,7 @@ fn run_events(events: Receiver<Event>, subscribes: Subscribes) {
                     &content,
                     &sender.account().to_string(),
                     &sender.signer().to_string(),
+                    &message_id,
                 );
             }
             Event::ConversationMembersChanged { convo_id } => {

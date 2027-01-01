@@ -14,6 +14,8 @@ use std::time::Duration;
 use account_log::{
     AccountEntry, AccountLog, AccountLogDraft, AccountLogError, Ed25519SigningKey, EntryData,
 };
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use components::{CachedAuth, HttpAuthClient};
 use logos_account::{
     Account, AccountError, AccountProvider, AccountPublisher, AccountResolver, ChatRead, ChatWrite,
@@ -25,10 +27,11 @@ use logos_generic_chat::{
 };
 use message_store::Direction;
 
+use crate::content::{self, Body, Typed};
 use crate::delivery::{delivery_outcome, SdkDelivery, SdkPublisher, Subscribes};
 use crate::display_name::DisplayNameError;
 use crate::status;
-use crate::{Conversation, GroupMember, Message, Status};
+use crate::{Conversation, GroupMember, Message, Status, TypedContent, TypedMessage};
 
 /// The devnet registry: DirectV1 publishes this installation's key package there
 /// and fetches a peer's, and every account's log lives there too. Used unless
@@ -71,6 +74,8 @@ pub(crate) enum CoreError {
     Store(#[from] rusqlite::Error),
     #[error(transparent)]
     DisplayName(#[from] DisplayNameError),
+    #[error("bad typed message: {0}")]
+    BadContent(String),
     #[error("publishing the account's log failed: {0}")]
     Account(#[from] AccountError),
 }
@@ -89,6 +94,12 @@ pub(crate) enum InitError {
 /// Character cap for a conversation-list preview. Mirrored on the UI so live and
 /// rehydrated previews agree.
 const PREVIEW_MAX_CHARS: usize = 160;
+
+/// How many typed messages one read returns at most.
+const TYPED_PAGE: usize = 200;
+
+/// The bytes of typed messages after which a read takes no further one.
+const TYPED_PAGE_BYTES: usize = 1_000_000;
 
 // ── Lifecycle ────────────────────────────────────────────────────────────────
 
@@ -624,6 +635,19 @@ fn record_message(
     Ok(())
 }
 
+/// Record a typed message in `chat.db`, with its chat's row when
+/// `chat_changed`. Returns its `seq`.
+fn record_typed(
+    d: &mut Display,
+    message: &message_store::Message,
+    chat_changed: bool,
+) -> Result<i64, CoreError> {
+    let session = d.state.chats.get(&message.chat_id);
+    let chat_db = d.chat_db.as_mut().ok_or(CoreError::NotInit)?;
+    let session = session.filter(|_| chat_changed);
+    Ok(persistence::record_typed(chat_db, session, message)?)
+}
+
 /// Fails unless `convo_id` is a conversation of this session:
 /// [`CoreError::NotFound`] for an unknown one, [`CoreError::HistoryOnly`] for
 /// one kept from a previous session.
@@ -967,6 +991,77 @@ pub(crate) fn send_message(convo_id: &str, content: &str) -> Result<(), CoreErro
     Ok(())
 }
 
+/// Send content that isn't text, and record it apart from the text. Returns its
+/// message id.
+pub(crate) fn send_typed_message(
+    convo_id: &str,
+    content: TypedContent,
+) -> Result<String, CoreError> {
+    let payload = STANDARD
+        .decode(&content.payload_base64)
+        .map_err(|e| CoreError::BadContent(format!("the payload is not base64: {e}")))?;
+    let body = content::encode(&Typed {
+        content_type: content.content_type,
+        payload,
+        fallback: content.fallback.as_deref().and_then(non_empty),
+        in_reply_to: content.in_reply_to.as_deref().and_then(non_empty),
+    })
+    .map_err(CoreError::BadContent)?;
+    check_live(convo_id)?;
+
+    let message_id = with_client(|client| client.send_message(convo_id, &body))??;
+    tracing::info!("sent a typed message of {} bytes to {convo_id}", body.len());
+
+    let message = message_store::Message {
+        message_id: Some(message_id.clone()),
+        ..chat_message(convo_id, Direction::Sent, now_ms(), &body)
+    };
+    with_display_mut(|d| {
+        // Deleted while it was being sent.
+        if !d.state.chats.contains_key(convo_id) {
+            return Ok(());
+        }
+        record_typed(d, &message, false).map(drop)
+    })?;
+    Ok(message_id)
+}
+
+/// The typed messages of `convo_id` whose `seq` is above `after_seq`, a page at
+/// most. Like `get_messages` it has no error channel: a failed read is logged.
+pub(crate) fn get_typed_messages(convo_id: &str, after_seq: i64) -> Vec<TypedMessage> {
+    let page = with_display(|d| match d.chat_db.as_ref() {
+        Some(chat_db) => persistence::typed_messages(chat_db, convo_id, after_seq, TYPED_PAGE),
+        None => Ok(Vec::new()),
+    });
+    let mut bytes = 0;
+    page.inspect_err(|e| tracing::error!("reading typed messages failed: {e}"))
+        .unwrap_or_default()
+        .into_iter()
+        .take_while(|stored| {
+            let wanted = bytes < TYPED_PAGE_BYTES;
+            bytes += stored.message.content.len();
+            wanted
+        })
+        .filter_map(|stored| {
+            let Body::Typed(typed) = content::read(&stored.message.content) else {
+                return None;
+            };
+            Some(TypedMessage {
+                seq: stored.seq,
+                from_self: stored.message.direction == Direction::Sent,
+                content_type: typed.content_type,
+                payload_base64: STANDARD.encode(typed.payload),
+                fallback: typed.fallback,
+                in_reply_to: typed.in_reply_to,
+                timestamp_ms: stored.message.timestamp_ms,
+                sender: stored.message.sender_account,
+                message_id: stored.message.message_id,
+                delivered: stored.delivered,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn set_conversation_nickname(convo_id: &str, nickname: &str) -> Result<(), CoreError> {
     with_display_mut(|d| {
         let session = d.state.chats.get_mut(convo_id).ok_or(CoreError::NotFound)?;
@@ -1123,7 +1218,8 @@ pub(crate) fn record_conversation_started(convo_id: &str, kind: ConversationKind
 
 /// Record an inbound message (the client's `MessageReceived` event) and surface
 /// it. `account` is the sender's account address, `installation` the key of
-/// the installation it sent from. No-op for a locally-deleted conversation; an
+/// the installation it sent from, `message_id` libchat's id for the message. A
+/// body that isn't text is recorded apart. No-op for a locally-deleted conversation; an
 /// unknown conversation is created defensively (the preceding
 /// `ConversationStarted` normally creates it first). Called from the event
 /// consumer thread; takes only the display lock.
@@ -1132,6 +1228,7 @@ pub(crate) fn record_message_received(
     content: &[u8],
     account: &str,
     installation: &str,
+    message_id: &str,
 ) {
     with_display_mut(|d| {
         if d.state.deleted.contains(convo_id) {
@@ -1171,18 +1268,22 @@ pub(crate) fn record_message_received(
         let message = message_store::Message {
             sender_account: Some(account.to_owned()),
             sender_installation: Some(installation.to_owned()),
+            message_id: non_empty(message_id),
             ..chat_message(convo_id, Direction::Received, ts, content)
         };
         // Event consumer has no caller to return to; log a failed write.
-        if let Err(e) = record_message(d, message, chat_changed) {
-            tracing::error!("recording an inbound message failed: {e}");
+        match content::read(content) {
+            Body::Text(text) => {
+                if let Err(e) = record_message(d, message, chat_changed) {
+                    tracing::error!("recording an inbound message failed: {e}");
+                }
+                crate::emit_message_received(convo_id, &text, ts as i64, account);
+            }
+            Body::Typed(_) => match record_typed(d, &message, chat_changed) {
+                Ok(seq) => crate::emit_typed_message_received(convo_id, seq),
+                Err(e) => tracing::error!("recording an inbound typed message failed: {e}"),
+            },
         }
-        crate::emit_message_received(
-            convo_id,
-            &String::from_utf8_lossy(content),
-            ts as i64,
-            account,
-        );
         if peer_learned {
             crate::emit_conversation_updated(convo_id);
         }
@@ -1551,13 +1652,51 @@ mod tests {
         const CONVO: &str = "incoming-direct";
         with_display_mut(|d| d.state.chats.insert(CONVO.into(), direct_chat(CONVO)));
 
-        record_message_received(CONVO, b"hi saro", "raya-account", "raya-device");
+        record_message_received(CONVO, b"hi saro", "raya-account", "raya-device", "m1");
 
         let peer = list_conversations()
             .into_iter()
             .find(|c| c.convo_id == CONVO)
             .and_then(|c| c.peer);
         assert_eq!(peer.as_deref(), Some("raya-account"));
+    }
+
+    #[test]
+    fn an_inbound_typed_message_is_read_apart_from_the_text() {
+        const CONVO: &str = "incoming-typed";
+        let dir = tempfile::tempdir().unwrap();
+        with_display_mut(|d| {
+            d.chat_db = Some(persistence::open(&dir.path().join("chat.db"), KEY).unwrap());
+            d.state.chats.insert(CONVO.into(), direct_chat(CONVO));
+        });
+        let image = content::encode(&Typed {
+            content_type: "image/webp".into(),
+            payload: vec![0xFF, 0x00],
+            fallback: Some("sent an image".into()),
+            in_reply_to: None,
+        })
+        .unwrap();
+
+        record_message_received(CONVO, b"look", "raya-account", "raya-device", "m1");
+        record_message_received(CONVO, &image, "raya-account", "raya-device", "m2");
+
+        let text = get_messages(CONVO);
+        assert_eq!(text.len(), 1);
+        assert_eq!(text[0].message_id.as_deref(), Some("m1"));
+        let listed = list_conversations()
+            .into_iter()
+            .find(|c| c.convo_id == CONVO)
+            .unwrap();
+        assert_eq!(listed.message_count, 1);
+        assert_eq!(listed.preview.as_deref(), Some("look"));
+        let typed = get_typed_messages(CONVO, 0);
+        assert_eq!(typed.len(), 1);
+        assert_eq!(typed[0].content_type, "image/webp");
+        assert_eq!(typed[0].payload_base64, "/wA=");
+        assert_eq!(typed[0].fallback.as_deref(), Some("sent an image"));
+        assert_eq!(typed[0].sender.as_deref(), Some("raya-account"));
+        assert_eq!(typed[0].message_id.as_deref(), Some("m2"));
+        assert!(get_typed_messages(CONVO, typed[0].seq).is_empty());
     }
 
     #[test]

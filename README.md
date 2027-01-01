@@ -1,4 +1,25 @@
-# logos-chat-module
+# φ Chat Module
+
+> [!IMPORTANT]
+> **This is marclawclaw's fork (φ) of [logos-co/logos-chat-module](https://github.com/logos-co/logos-chat-module),**
+> not the Logos original, and not reviewed or endorsed by Logos.
+>
+> - Its module ID is `phi_chat_module`, so it can be installed beside Logos' own `chat_module`.
+> - It keeps its account and chats in a folder of its own. An account made with `chat_module` does not carry over:
+>   you start with a new address, and the people you chat with need it.
+> - The two can't take over each other's data. Both use the one `delivery_module`, and so the same network.
+
+## What differs from the original
+
+The aim is to stay compatible with the original. A change that the people you chat with could notice has to be listed here.
+
+| Change | For people who use the original |
+|---|---|
+| Module ID, display name and docs | Nothing |
+| `get_messages` gives received messages their `message_id` too | Nothing |
+| Text that arrives in libchat's `message-types` envelope, as `chat-cli` sends it, is read, though not which message it replies to. Text still goes out without one | Nothing |
+| **Typed messages**, such as images: `send_typed_message`, `get_typed_messages` and `typed_message_received` | **They see a line of garbled text for each typed message we send.** `chat-cli` shows its fallback line instead. The format is libchat's own, unchanged |
+| **Groups.** Not a change of ours: libchat changed its group protocol after the original's 0.4.1, and this fork follows libchat's development version | **Groups don't work with release 0.4.1.** Its people join a group made here, but neither side gets the other's messages, and ours can't join a group made there. Direct chats work |
 
 A Rust [Logos Module](https://github.com/logos-co/logos-liblogos) that wraps
 [libchat](https://github.com/logos-messaging/logos-chat) and exposes
@@ -12,7 +33,7 @@ A companion QML UI App lives in
 ## Build
 
 ```bash
-nix build .#chat_module    # the full Qt plugin
+nix build .#phi_chat_module    # the full Qt plugin
 ```
 
 `nix build` is the entry point and needs no manual hash bookkeeping:
@@ -46,7 +67,7 @@ it: `metadata.json#codegen` drives `logos-lidl-gen` to produce this module's own
 implementation scaffold, and a consumer runs the same generator over the same
 file to get a typed caller.
 
-The published **[API reference](https://logos-co.github.io/logos-chat-module/latest/pages/api_reference.html)**
+The API reference, which `make docs` builds,
 is rendered from that contract, so it cannot drift from it, and alongside it are
 the internal docs: how the module is put together, and what it logs. For a
 walk-through of the calls in order, with working code, see
@@ -66,14 +87,14 @@ on every network; the flake re-exports them as `.#rln_module-lgx`,
 delivery's
 [RLN guide](https://github.com/logos-co/logos-delivery-module/blob/master/docs/pages/rln.md)).
 `logos.dev` runs without RLN. The RLN chain has no Windows build, so the shipped
-`delivery_module` does not load on Windows yet; `chat_module`'s Windows CI runs
+`delivery_module` does not load on Windows yet; `phi_chat_module`'s Windows CI runs
 against an RLN-optional test build of `delivery_module`.
-Load `chat_module` via `logoscore` or Basecamp.
+Load `phi_chat_module` via `logoscore` or Basecamp.
 
 Bring-up is `init(config)`, taking a `ChatConfig` record whose every field is
 optional: `delivery_preset` (empty or absent → `logos.test`) and `log_level`.
 What it does, and how you learn the module is ready, is on
-[`init`](https://logos-co.github.io/logos-chat-module/latest/pages/api_reference.html#init)
+[`init`](https://github.com/marclawclaw/logos-chat-module/blob/master/rust-lib/chat_module.lidl)
 in the API reference.
 
 The first `init` makes the module's account and keeps its key in the instance
@@ -84,7 +105,7 @@ A generated client passes the record itself. From the CLI, prefix the record's
 JSON with `json:` so `logoscore call` sends it as an object:
 
 ```bash
-logoscore call chat_module init 'json:{"delivery_preset":"logos.test","log_level":"debug"}'
+logoscore call phi_chat_module init 'json:{"delivery_preset":"logos.test","log_level":"debug"}'
 ```
 
 Two environment variables, read at `init` from the environment the module
@@ -117,7 +138,7 @@ and `messagingOverrides` at the top level), so the node picks its own ports.
 ## Doc-tests
 
 The specs under [`doctests/`](doctests/) are executable usage tutorials: each
-loads `chat_module` into headless
+loads `phi_chat_module` into headless
 [`logoscore`](https://github.com/logos-co/logos-logoscore-cli) daemons and
 drives a real, end-to-end-encrypted exchange between them over the live
 delivery network, documenting the module's API by example.
@@ -139,7 +160,7 @@ nix run github:logos-co/logos-doctest -- run doctests/chat-module-exchange.test.
 CI runs them on a local delivery fleet rather than logos.dev, so a pull request
 does not depend on a public fleet being up: [`doctests/fleet/`](doctests/fleet/)
 starts a boot node and a Store node in docker, and
-`LOGOS_CHAT_DELIVERY_CONFIG_PATH` points every daemon's `chat_module` at them. A
+`LOGOS_CHAT_DELIVERY_CONFIG_PATH` points every daemon's `phi_chat_module` at them. A
 nightly run on master joins logos.dev. Every run uses the devnet contact
 registry. To run a spec on the local fleet:
 
@@ -150,11 +171,16 @@ LOGOS_CHAT_DELIVERY_CONFIG_PATH=$PWD/doctests/fleet/delivery.json \
 docker compose -f doctests/fleet/docker-compose.yml down
 ```
 
+## Checking against the original
+
+`tests/interop/run.py` runs this fork and Logos' released `chat_module` side by side, on a network that only they are
+in, and checks that text, groups and typed messages work between them as the table above says. Run it after a change to
+the protocol or to the version of libchat.
+
 ## Documentation
 
-The module's documentation is published at
-**<https://logos-co.github.io/logos-chat-module/>** — the API reference
-generated from the contract, and the internal docs.
+The module's documentation is the API reference generated from the contract, and the internal docs. Releases of
+this fork publish it at <https://marclawclaw.github.io/logos-chat-module/>; until the first one, build it locally.
 
 ### Building the documentation
 
