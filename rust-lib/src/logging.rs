@@ -5,7 +5,8 @@
 //! two places: stderr, where the module's own diagnostics already go, so the
 //! chat stack's own account of a failure is available next to them; and a file
 //! in the instance directory the host assigned, which is what a consumer can
-//! hand over after the run is over.
+//! hand over after the run is over. Neither says anything of a temporary account
+//! (see `privacy`).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -159,6 +160,7 @@ pub(crate) fn install_once(level: &str) {
             .with(filter)
             .with(to_stderr)
             .with(to_file)
+            .with(crate::privacy::KeepTemporaryOut)
             .try_init();
         // Said in the module's own voice rather than through `tracing`, because
         // what it reports is whether `tracing` reaches anything at all. The

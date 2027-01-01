@@ -10,13 +10,15 @@
 //!
 //! The same goes to this run's log file, with a backtrace. A crash is the
 //! failure a reader most needs the file for, and it is the one thing that cannot
-//! arrive as a `tracing` event: the process is already on its way down.
+//! arrive as a `tracing` event: the process is already on its way down. While a
+//! temporary account exists the payload is left out, and the location and the
+//! backtrace have to do (see `privacy`).
 
 use std::backtrace::Backtrace;
 use std::panic;
 use std::sync::Once;
 
-use crate::logging;
+use crate::{logging, privacy};
 
 static INSTALL: Once = Once::new();
 
@@ -25,11 +27,17 @@ pub(crate) fn install_once() {
         let previous = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
             let payload = info.payload();
-            let msg = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("<non-string panic payload>");
+            // A payload can quote what the thread was working on.
+            let private = !privacy::may_log();
+            let msg = if private {
+                "<not shown: a temporary account exists>"
+            } else {
+                payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("<non-string panic payload>")
+            };
             let origin = match info.location() {
                 Some(loc) => format!("{}:{}:{}", loc.file(), loc.line(), loc.column()),
                 None => "<unknown location>".to_string(),
@@ -42,7 +50,10 @@ pub(crate) fn install_once() {
                 "CRITICAL: chat_module: panic at {origin}: {msg}\n{}",
                 Backtrace::force_capture()
             ));
-            previous(info);
+            // It prints the payload.
+            if !private {
+                previous(info);
+            }
         }));
     });
 }

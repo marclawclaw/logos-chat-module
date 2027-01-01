@@ -8,10 +8,16 @@
 //! logos-module-builder. The contract consumers call is `chat_module.lidl`;
 //! we implement it here.
 //!
-//! Thread safety. State is split across two locks (see [`module`]): the client
-//! lock guards the libchat `ChatClient` (held across crypto); the display lock
-//! guards the conversation history, so the read methods never wait on the slow
-//! client work. The operations below are safe to call from any thread.
+//! Accounts. The module runs one primary account and any number of others over
+//! the one delivery node (see [`accounts`]). A conversation of another account is
+//! named by a handle that names the account too, parsed here into a
+//! [`accounts::ConvoHandle`].
+//!
+//! Thread safety. Each account's state is split across two locks (see
+//! [`module`]): the client lock guards the libchat `ChatClient` (held across
+//! crypto); the display lock guards the conversation history, so the read methods
+//! never wait on the slow client work. The operations below are safe to call from
+//! any thread.
 //!
 //! `init` imposes no thread-affinity requirement: the SDK makes calls into
 //! delivery_module (event subscription, publish) thread-safe regardless of the
@@ -32,6 +38,7 @@
 //! is keyed from the host-assigned instance persistence path: obfuscated, not
 //! protected. Passphrase UX is planned.
 
+mod accounts;
 mod actions;
 mod content;
 mod delivery;
@@ -42,11 +49,16 @@ mod module;
 mod names;
 mod panic_hook;
 mod persistence;
+mod privacy;
+mod routes;
 mod status;
 
 use serde_json::Value;
 
+use accounts::Wiring;
+use actions::CoreError;
 use module::{module, InstallOutcome};
+use privacy::Scope;
 
 // The module-impl C ABI scaffold generated from chat_module.lidl: the
 // `ChatModule` trait, `RustModuleContext`, `install`, dispatch, the `emit_*`
@@ -69,14 +81,34 @@ pub(crate) use generated::{PhiChatModule as ChatModule, *};
 /// exists only to satisfy the `result` return type.
 const ERR_LOCK_POISONED: &str = "internal error: module lock poisoned";
 
+/// Run `f` under the module lock, so accounts start and end one at a time and
+/// not during a shutdown.
+fn with_wiring<R>(f: impl FnOnce(&Wiring) -> Result<R, CoreError>) -> Result<R, String> {
+    match module().with_state_mut(|ms| f(&ms.wiring)) {
+        Ok(Some(done)) => done.map_err(|e| e.to_string()),
+        Ok(None) => Err(CoreError::NotInit.to_string()),
+        Err(_) => Err(ERR_LOCK_POISONED.to_string()),
+    }
+}
+
+/// Start the accounts beside the primary one that are not running: at the first
+/// init all of them, at a repeated one those that failed.
+fn start_other_accounts() -> Result<Value, String> {
+    with_wiring(|wiring| {
+        accounts::restore(wiring);
+        Ok(Value::Null)
+    })
+}
+
 /// The `ChatModule` contract implementation. Stateless: all module state lives
-/// in the [`module`] singleton and the display lock, so every method delegates
-/// to `actions` (which own their locking) and `&mut self` is unused.
+/// in the [`module`] singleton and the running [`accounts`], so every method
+/// delegates to `actions` (which own their locking) and `&mut self` is unused.
 #[derive(Default)]
 struct ChatModuleImpl;
 
 impl ChatModule for ChatModuleImpl {
     fn init(&mut self, config: ChatConfig) -> Result<Value, String> {
+        let _scope = Scope::Kept.enter();
         panic_hook::install_once();
         logging::install_once(config.log_level.as_deref().unwrap_or_default());
 
@@ -93,7 +125,7 @@ impl ChatModule for ChatModuleImpl {
                 // bootstrap delivery, so its async completion callbacks acquire
                 // a free lock instead of re-entering the one init holds.
                 actions::start_delivery_bootstrap(preset);
-                Ok(Value::Null)
+                start_other_accounts()
             }
             Ok(Ok(InstallOutcome::AlreadyInstalled)) => {
                 if actions::claim_delivery_retry() {
@@ -105,7 +137,7 @@ impl ChatModule for ChatModuleImpl {
                          call shutdown() first to reconfigure"
                     );
                 }
-                Ok(Value::Null)
+                start_other_accounts()
             }
             Ok(Err(e)) => {
                 tracing::error!("init: {e}");
@@ -145,19 +177,68 @@ impl ChatModule for ChatModuleImpl {
     }
 
     fn set_display_name(&mut self, display_name: String) -> Result<Value, String> {
-        actions::set_display_name(&display_name)
+        accounts::find(None)
+            .and_then(|account| actions::set_display_name(&account, &display_name))
+            .map(|()| Value::Null)
+            .map_err(|e| e.to_string())
+    }
+
+    fn list_accounts(&mut self) -> Vec<AccountInfo> {
+        accounts::list()
+    }
+
+    fn create_account(&mut self, display_name: String, temporary: bool) -> Result<Value, String> {
+        with_wiring(|wiring| accounts::create(wiring, &display_name, temporary)).map(Value::String)
+    }
+
+    fn remove_account(&mut self, address: String) -> Result<Value, String> {
+        with_wiring(|wiring| accounts::remove(wiring, &address)).map(|()| Value::Null)
+    }
+
+    fn set_display_name_as(
+        &mut self,
+        account: String,
+        display_name: String,
+    ) -> Result<Value, String> {
+        accounts::find_named(&account)
+            .and_then(|account| actions::set_display_name(&account, &display_name))
             .map(|()| Value::Null)
             .map_err(|e| e.to_string())
     }
 
     fn create_conversation(&mut self, peer_address: String) -> Result<Value, String> {
-        actions::create_conversation(&peer_address)
+        accounts::find(None)
+            .and_then(|account| actions::create_conversation(&account, &peer_address))
+            .map(Value::String)
+            .map_err(|e| e.to_string())
+    }
+
+    fn create_conversation_as(
+        &mut self,
+        account: String,
+        peer_address: String,
+    ) -> Result<Value, String> {
+        accounts::find_named(&account)
+            .and_then(|account| actions::create_conversation(&account, &peer_address))
             .map(Value::String)
             .map_err(|e| e.to_string())
     }
 
     fn create_group_conversation(&mut self, name: String, desc: String) -> Result<Value, String> {
-        actions::create_group_conversation(&name, &desc)
+        accounts::find(None)
+            .and_then(|account| actions::create_group_conversation(&account, &name, &desc))
+            .map(Value::String)
+            .map_err(|e| e.to_string())
+    }
+
+    fn create_group_conversation_as(
+        &mut self,
+        account: String,
+        name: String,
+        desc: String,
+    ) -> Result<Value, String> {
+        accounts::find_named(&account)
+            .and_then(|account| actions::create_group_conversation(&account, &name, &desc))
             .map(Value::String)
             .map_err(|e| e.to_string())
     }
@@ -171,7 +252,7 @@ impl ChatModule for ChatModuleImpl {
         let peer_addresses: Vec<String> =
             serde_json::from_value(peer_addresses).map_err(|e| e.to_string())?;
         let peer_addresses: Vec<&str> = peer_addresses.iter().map(String::as_str).collect();
-        actions::add_group_members(&convo_id, &peer_addresses)
+        actions::add_group_members(&convo_id.into(), &peer_addresses)
             .map(|()| Value::Null)
             .map_err(|e| e.to_string())
     }
@@ -181,7 +262,7 @@ impl ChatModule for ChatModuleImpl {
     }
 
     fn get_messages(&mut self, convo_id: String) -> Vec<Message> {
-        actions::get_messages(&convo_id)
+        actions::get_messages(&convo_id.into())
     }
 
     fn send_typed_message(
@@ -189,37 +270,37 @@ impl ChatModule for ChatModuleImpl {
         convo_id: String,
         content: TypedContent,
     ) -> Result<Value, String> {
-        actions::send_typed_message(&convo_id, content)
+        actions::send_typed_message(&convo_id.into(), content)
             .map(Value::String)
             .map_err(|e| e.to_string())
     }
 
     fn get_typed_messages(&mut self, convo_id: String, after_seq: i64) -> Vec<TypedMessage> {
-        actions::get_typed_messages(&convo_id, after_seq)
+        actions::get_typed_messages(&convo_id.into(), after_seq)
     }
 
     fn list_group_members(&mut self, convo_id: String) -> Vec<GroupMember> {
-        actions::list_group_members(&convo_id)
+        actions::list_group_members(&convo_id.into())
     }
 
     fn get_debug_data(&mut self, convo_id: String) -> Result<Value, String> {
-        actions::get_debug_data(&convo_id)
+        actions::get_debug_data(&convo_id.into())
             .map(Value::Object)
             .map_err(|e| e.to_string())
     }
 
     fn get_conversation_status(&mut self, convo_id: String) -> String {
-        actions::get_conversation_status(&convo_id).to_owned()
+        actions::get_conversation_status(&convo_id.into()).to_owned()
     }
 
     fn repair_conversation(&mut self, convo_id: String) -> Result<Value, String> {
-        actions::repair_conversation(&convo_id)
+        actions::repair_conversation(&convo_id.into())
             .map(|()| Value::Null)
             .map_err(|e| e.to_string())
     }
 
     fn send_message(&mut self, convo_id: String, content: String) -> Result<Value, String> {
-        actions::send_message(&convo_id, &content)
+        actions::send_message(&convo_id.into(), &content)
             .map(|()| Value::Null)
             .map_err(|e| e.to_string())
     }
@@ -229,13 +310,13 @@ impl ChatModule for ChatModuleImpl {
         convo_id: String,
         nickname: String,
     ) -> Result<Value, String> {
-        actions::set_conversation_nickname(&convo_id, &nickname)
+        actions::set_conversation_nickname(&convo_id.into(), &nickname)
             .map(|()| Value::Null)
             .map_err(|e| e.to_string())
     }
 
     fn delete_conversation(&mut self, convo_id: String) -> Result<Value, String> {
-        actions::delete_conversation(&convo_id)
+        actions::delete_conversation(&convo_id.into())
             .map(|()| Value::Null)
             .map_err(|e| e.to_string())
     }
