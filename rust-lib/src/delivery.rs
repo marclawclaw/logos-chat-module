@@ -279,10 +279,10 @@ impl SdkPublisher {
 
     /// Hands `payload` to delivery_module as one message, whose outcome is
     /// reported under `receipt`, and to the other accounts on `topic`. Where
-    /// nothing may leave openly, the node is asked first if it is still the one
-    /// known to see to that.
+    /// nothing may leave openly, or to another network, the node is asked first if
+    /// it is still the one known to see to that.
     fn send(&self, topic: &str, payload: Vec<u8>, receipt: PublishReceipt) {
-        if !anonymity::is_required() {
+        if !anonymity::asks_node() {
             self.send_now(topic, payload, receipt);
             return;
         }

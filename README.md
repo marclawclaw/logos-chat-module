@@ -28,6 +28,7 @@ The aim is to stay compatible with the original. A change that the people you ch
 | **Typed messages**, such as images: `send_typed_message`, `get_typed_messages` and `typed_message_received` | **They see a line of garbled text for each typed message we send.** `chat-cli` shows its fallback line instead. The format is libchat's own, unchanged |
 | Several accounts side by side, and temporary ones: `create_account` and the calls beside it | Nothing: each is an account like any other |
 | **Hiding where messages come from**: `anonymity` in `init`'s config, off unless asked for. At `"required"`, a payload over 2,600 bytes goes out in parts that only this fork puts together | Short messages arrive as ever. **With someone who has it at `"required"`, they can't start a chat or receive a long message**: they don't see what came in parts |
+| **Private networks**: `private_network` in `init`'s config, and the [server](community/README.md) that runs one | Nobody on another network can be reached from one, nor reach its members |
 | **Running a group**: `set_group_metadata` renames it, `remove_group_members` takes people out, and `list_pending_group_changes` and `group_change_failed` tell what became of a change | They see the new name, and who was removed is out |
 | **Admins**: `set_member_role`, `set_invite_policy`, `own_role`, `invite_policy` and a member's `role`. Whoever makes a group is its admin. libchat has no roles, so they travel in a part of the group's data that it skips | **Their app knows no roles.** They can rename the group, invite and remove whoever they are, and our members follow. Where everybody runs this fork, each installation refuses what its author had no right to do. Only an admin can invite someone who uses the original |
 | **Several computers for one account, and a backup**: `save_backup`, `restore_backup`, `list_devices`, `remove_device` and `rejoin_account`. Each start of the original takes every other installation off the account; ours takes off only one whose keys are lost. Members invite a person's new computer to their groups by themselves, through a group proposal of ours (`0xFF04`, and the account's log in `0xFF03`) that is used only where everybody's app knows it | They write to somebody with two computers as to anyone. **A direct chat with them is open only on the computers the person had when it began**, and on a new one it starts anew. In a group with them, only an admin's app can let a new computer in. Anyone who reads the log can tell how many computers an account has |
@@ -105,8 +106,8 @@ against an RLN-optional test build of `delivery_module`.
 Load `phi_chat_module` via `logoscore` or Basecamp.
 
 Bring-up is `init(config)`, taking a `ChatConfig` record whose every field is
-optional: `delivery_preset` (empty or absent → `logos.test`), `log_level` and
-`anonymity`.
+optional: `delivery_preset` (empty or absent → `logos.test`), `private_network`,
+`log_level` and `anonymity`.
 What it does, and how you learn the module is ready, is on
 [`init`](https://github.com/marclawclaw/logos-chat-module/blob/master/rust-lib/chat_module.lidl)
 in the API reference.
@@ -144,8 +145,13 @@ message that finds no route there fails instead of going out openly. What that
 covers, what it doesn't and what it costs is on `init`'s page too.
 `status().anonymity` reports what the delivery node really does.
 
+A family or community can run a network of its own, with its own delivery node and
+contact directory: [`community/`](community/README.md) has the server.
+`private_network` joins one. Each network has accounts and chats of its own, so
+nothing of an account reaches a network it wasn't made on.
+
 Two environment variables, read at `init` from the environment the module
-process inherits from its host, point the module at other infrastructure:
+process inherits from its host, point the module at other infrastructure, unless `private_network` is given:
 
 | Variable | Effect |
 |---|---|

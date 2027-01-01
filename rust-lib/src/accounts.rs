@@ -28,7 +28,7 @@ use crate::delivery::{Node, SdkDelivery, SdkPublisher, Sent, Subscriber, Subscri
 use crate::delivery_module::MessageReceivedEvent;
 use crate::devices::{self, Devices};
 use crate::inbound::{self, Consumer};
-use crate::module::Client;
+use crate::module::{with_node, Client};
 use crate::persistence::{self, AppState};
 use crate::privacy::{Entered, Presence, Scope};
 use crate::reports::Reports;
@@ -666,7 +666,8 @@ pub(crate) fn save_backup(address: &str, to: &Path, passphrase: &str) -> Result<
         return Err(CoreError::TemporaryAccount);
     }
     // A connection of its own, so the account goes on while a long history is copied.
-    backup::write(&account.home.open_chat_db()?, to, passphrase)?;
+    let network = with_node(|n| n.private_network.clone());
+    backup::write(&account.home.open_chat_db()?, &network, to, passphrase)?;
     tracing::info!("saved a backup of an account");
     Ok(())
 }
@@ -689,9 +690,12 @@ pub(crate) fn restore_backup(
         Some(_) => wiring.instance_dir.clone(),
         None => wiring.accounts_dir().join(address.to_string()),
     };
+    let network = with_node(|n| n.private_network.clone());
     let account = with_staging(wiring, |staging| {
         let chat_db = staging.join(CHAT_DB);
-        let address = backup::read(from, passphrase, &chat_db, |a| db_key(&new_dir(a)))?;
+        let address = backup::read(from, &network, passphrase, &chat_db, |a| {
+            db_key(&new_dir(a))
+        })?;
         if list().iter().any(|a| a.address == address.to_string()) {
             return Err(CoreError::AccountExists);
         }

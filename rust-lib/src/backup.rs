@@ -19,9 +19,15 @@ use crate::persistence;
 /// try one after the other for as long as they like.
 const MIN_PASSPHRASE: usize = 12;
 
-/// Writes `chat_db`, the open `chat.db` of an account, to the new file `to`, encrypted
-/// under `passphrase`. Leaves no file when it fails.
-pub(crate) fn write(chat_db: &Connection, to: &Path, passphrase: &str) -> Result<(), CoreError> {
+/// Writes `chat_db`, the open `chat.db` of an account on the network `network` (see
+/// [`crate::network::Network::id`]), to the new file `to`, encrypted under
+/// `passphrase`. Leaves no file when it fails.
+pub(crate) fn write(
+    chat_db: &Connection,
+    network: &str,
+    to: &Path,
+    passphrase: &str,
+) -> Result<(), CoreError> {
     if passphrase.trim().chars().count() < MIN_PASSPHRASE {
         return Err(CoreError::BadArgument(format!(
             "the passphrase needs at least {MIN_PASSPHRASE} characters"
@@ -49,6 +55,7 @@ pub(crate) fn write(chat_db: &Connection, to: &Path, passphrase: &str) -> Result
     };
     create_private(unfinished).map_err(failed)?;
     let written = persistence::copy_for_new_installation(chat_db, unfinished, passphrase)
+        .and_then(|()| note_network(unfinished, passphrase, network))
         .map_err(CoreError::from)
         .and_then(|()| {
             fs::File::open(unfinished)
@@ -60,6 +67,15 @@ pub(crate) fn write(chat_db: &Connection, to: &Path, passphrase: &str) -> Result
         let _ = fs::remove_file(unfinished);
     }
     written
+}
+
+/// An account must not reach a network it wasn't made on, so its backup names it.
+fn note_network(backup: &Path, passphrase: &str, network: &str) -> rusqlite::Result<()> {
+    let conn = Connection::open(backup)?;
+    conn.pragma_update(None, "key", passphrase)?;
+    conn.execute_batch("CREATE TABLE backup (network TEXT NOT NULL)")?;
+    conn.execute("INSERT INTO backup VALUES (?1)", [network])?;
+    conn.close().map_err(|(_, e)| e)
 }
 
 /// An empty file that only its owner can read, in place of what an earlier backup
@@ -78,9 +94,11 @@ pub(crate) fn create_private(path: &Path) -> std::io::Result<()> {
 }
 
 /// Copies the backup `from` to `to`, where it is a `chat.db` keyed with what `key`
-/// says for its account. Returns that account.
+/// says for its account. Returns that account. Fails for one from another network than
+/// `network`.
 pub(crate) fn read(
     from: &Path,
+    network: &str,
     passphrase: &str,
     to: &Path,
     key: impl FnOnce(&AccountAddr) -> String,
@@ -109,6 +127,13 @@ pub(crate) fn read(
         .ok()
         .flatten()
         .ok_or_else(|| CoreError::BadArgument("this file holds no account".into()))?;
+    let of: String = conn.query_row("SELECT network FROM backup", [], |row| row.get(0))?;
+    if of != network {
+        return Err(CoreError::BadArgument(
+            "this backup is from another network; switch to that one first".into(),
+        ));
+    }
+    conn.execute_batch("DROP TABLE backup")?;
     conn.pragma_update(None, "rekey", key(&address))?;
     conn.close().map_err(|(_, e)| e)?;
     Ok(address)

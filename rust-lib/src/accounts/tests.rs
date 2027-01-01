@@ -760,12 +760,16 @@ fn a_failed_send_is_reported_to_the_account_that_sent_it() {
     assert!(!raised("message_failed", &saros));
 }
 
+fn logos() -> crate::network::Network {
+    crate::network::Network::Preset("logos.dev".into())
+}
+
 /// Leaves the anonymity level as other tests expect it.
 struct Reset;
 
 impl Drop for Reset {
     fn drop(&mut self) {
-        anonymity::ask(None);
+        anonymity::ask(None, &logos());
     }
 }
 
@@ -777,8 +781,8 @@ fn what_goes_out_in_parts_arrives_whole() {
     let raya = create(&running.wiring, "", true).unwrap();
     let _reset = Reset;
     *instance.network.peer_id.lock().unwrap() = PEER_ID.into();
-    anonymity::ask(Some(Anonymity::Required));
-    anonymity::node_runs_at(Some(Anonymity::Required), Some(PEER_ID.into())).unwrap();
+    anonymity::ask(Some(Anonymity::Required), &logos());
+    anonymity::node_runs_at(Some(Anonymity::Required), false, Some(PEER_ID.into())).unwrap();
 
     let (saros, rayas) = talk(&saro, &raya);
     let large = "x".repeat(3 * mix_parts::MAX_MESSAGE);
@@ -796,8 +800,8 @@ fn nothing_leaves_through_another_node_than_the_one_known_to_mix() {
     let _reset = Reset;
     let raya = instance.peer();
     *instance.network.peer_id.lock().unwrap() = PEER_ID.into();
-    anonymity::ask(Some(Anonymity::Required));
-    anonymity::node_runs_at(Some(Anonymity::Required), Some(PEER_ID.into())).unwrap();
+    anonymity::ask(Some(Anonymity::Required), &logos());
+    anonymity::node_runs_at(Some(Anonymity::Required), false, Some(PEER_ID.into())).unwrap();
     let convo = meet(&raya);
     let sent = instance.network.stored.lock().unwrap().len();
 
@@ -2119,7 +2123,7 @@ fn second_computer(instance: &Instance, backup: &Path) -> Peer {
     let dir = tempfile::tempdir().unwrap();
     let link = Link::new(dir.path(), &instance.registry_url, &instance.network);
     let chat_db = dir.path().join(CHAT_DB);
-    crate::backup::read(backup, PASSPHRASE, &chat_db, |_| db_key(dir.path())).unwrap();
+    crate::backup::read(backup, "", PASSPHRASE, &chat_db, |_| db_key(dir.path())).unwrap();
     let home = Home::Primary(dir.path().to_owned());
     let chat_db = home.open_chat_db().unwrap();
     Peer {
@@ -2335,7 +2339,7 @@ fn a_backup_takes_the_place_of_an_unused_account_only() {
     let raya_backup = {
         let path = instance.dir.path().join("raya.backup");
         let chat_db = raya.account.home.open_chat_db().unwrap();
-        crate::backup::write(&chat_db, &path, PASSPHRASE).unwrap();
+        crate::backup::write(&chat_db, "", &path, PASSPHRASE).unwrap();
         path
     };
     let raya_here = restore_backup(&running.wiring, &raya_backup, PASSPHRASE).unwrap();
@@ -2400,10 +2404,14 @@ fn a_backup_that_cannot_be_used_changes_nothing() {
     // One of somebody else, which the registry doesn't let in.
     let raya = instance.peer();
     let chat_db = raya.account.home.open_chat_db().unwrap();
-    crate::backup::write(&chat_db, &at("c"), PASSPHRASE).unwrap();
+    crate::backup::write(&chat_db, "", &at("c"), PASSPHRASE).unwrap();
     instance.registry.refuse(&raya.address());
     assert!(restore(at("c"), PASSPHRASE).is_err());
     fs::remove_file(at("c")).unwrap();
+    instance.registry.accept_all();
+    crate::backup::write(&chat_db, "a-village", &at("d"), PASSPHRASE).unwrap();
+    refused(restore(at("d"), PASSPHRASE), "from another network");
+    fs::remove_file(at("d")).unwrap();
 
     assert_eq!(addresses(), [saro, temporary]);
     assert_eq!(instance.files(), files);

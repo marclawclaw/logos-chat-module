@@ -53,6 +53,7 @@ mod logging;
 mod mix_parts;
 mod module;
 mod names;
+mod network;
 mod panic_hook;
 mod persistence;
 mod privacy;
@@ -70,7 +71,8 @@ use serde_json::Value;
 use accounts::Wiring;
 use actions::CoreError;
 use anonymity::Anonymity;
-use module::{module, InstallOutcome};
+use module::{module, with_node, InstallOutcome};
+use network::Network;
 use privacy::Scope;
 
 // The module-impl C ABI scaffold generated from chat_module.lidl: the
@@ -130,27 +132,34 @@ impl ChatModule for ChatModuleImpl {
         panic_hook::install_once();
         logging::install_once(config.log_level.as_deref().unwrap_or_default());
 
-        let preset = match config.delivery_preset.as_deref().unwrap_or_default() {
-            "" => "logos.test",
-            named => named,
-        };
+        let refused = |e: &String| tracing::error!("init: {e}");
+        let network =
+            Network::from_config(config.delivery_preset.as_deref(), config.private_network)
+                .inspect_err(refused)?;
         let anonymity = Anonymity::from_config(config.anonymity.as_deref())
-            .inspect_err(|e| tracing::error!("init: {e}"))?;
+            .and_then(|asked| anonymity::on(&network, asked))
+            .inspect_err(refused)?;
 
-        match module().install_with(|| actions::initialize(anonymity)) {
+        match module().install_with(|| actions::initialize(&network, anonymity)) {
             Err(_) => Err(ERR_LOCK_POISONED.to_string()),
             Ok(Ok(InstallOutcome::Installed)) => {
                 tracing::info!("init: state installed, bootstrapping delivery");
                 // State is installed and the module lock is released; only now
                 // bootstrap delivery, so its async completion callbacks acquire
                 // a free lock instead of re-entering the one init holds.
-                actions::start_delivery_bootstrap(preset, anonymity);
+                actions::start_delivery_bootstrap(&network, anonymity);
                 start_other_accounts()
             }
             Ok(Ok(InstallOutcome::AlreadyInstalled)) => {
+                // Delivery must not start on a network the accounts aren't from.
+                if with_node(|n| n.private_network != network.id()) {
+                    return Err("already initialised on another network; \
+                                call shutdown() first"
+                        .into());
+                }
                 if actions::claim_delivery_retry() {
                     tracing::info!("init: delivery never started, bootstrapping it again");
-                    actions::start_delivery_bootstrap(preset, anonymity);
+                    actions::start_delivery_bootstrap(&network, anonymity);
                 } else {
                     tracing::warn!(
                         "init: already initialised; any new arguments are ignored, \
