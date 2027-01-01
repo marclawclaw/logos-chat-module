@@ -190,7 +190,8 @@ impl CatchUp {
         while !self.publisher.subscriber.subscribes.is_closed() {
             let live = self.live.get();
             let now = Instant::now();
-            if live.began > caught_up_at && retry_at.is_none_or(|at| now >= at) {
+            let may_ask = retry_at.is_none_or(|at| now >= at);
+            if live.began > caught_up_at && may_ask {
                 if caught_up_at > 0 {
                     self.publisher.inbox.hold();
                 }
@@ -213,9 +214,15 @@ impl CatchUp {
                     }
                 }
                 self.let_go(&holding);
-            } else if caught_up_at > 0 && self.has_new_address.swap(false, Ordering::SeqCst) {
+            } else if caught_up_at > 0
+                && may_ask
+                && self.has_new_address.swap(false, Ordering::SeqCst)
+            {
+                retry_at = None;
                 if let Err(e) = self.newcomers(&mut asked) {
-                    tracing::warn!("catch-up: {e}");
+                    tracing::warn!("catch-up: {e}; a new conversation is asked for later");
+                    self.has_new_address.store(true, Ordering::SeqCst);
+                    retry_at = Some(Instant::now() + RETRY_AFTER);
                 }
             }
             if live.online && live.began == caught_up_at && saved_at.elapsed() >= SAVE_EVERY {
