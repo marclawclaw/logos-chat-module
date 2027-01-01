@@ -2,7 +2,7 @@
 //! `message-types` envelope. Text goes out without an envelope, as Logos'
 //! chat_module sends and expects it.
 
-use message_types::{ContentId, Message, MessageContent};
+use message_types::{ContentId, Message, MessageContent, Timer};
 
 /// The largest body [`encode`] makes. delivery_module drops a message over
 /// 150 KiB after it was accepted, and encryption adds to this.
@@ -24,7 +24,7 @@ pub(crate) struct Text {
 }
 
 /// The envelope's fields.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Typed {
     pub content_type: String,
     pub payload: Vec<u8>,
@@ -37,6 +37,7 @@ pub(crate) fn read(bytes: &[u8]) -> Body {
     let Message {
         content,
         in_reply_to,
+        ..
     } = message_types::decode(bytes);
     let in_reply_to = in_reply_to.map(|id| id.as_str().to_owned());
     match content {
@@ -68,6 +69,13 @@ pub(crate) fn read_text(bytes: &[u8]) -> Text {
     }
 }
 
+/// The timer that goes with a message that is to disappear.
+pub(crate) fn timer(bytes: &[u8]) -> Option<Timer> {
+    message_types::decode(bytes)
+        .timer
+        .filter(|timer| timer.seconds > 0)
+}
+
 /// A body as one line of chat. One in a newer envelope, or a broken one, is the
 /// text that says so.
 fn line(bytes: &[u8], content: MessageContent) -> String {
@@ -78,35 +86,80 @@ fn line(bytes: &[u8], content: MessageContent) -> String {
     }
 }
 
-/// The body to send for a text that answers the message `in_reply_to`.
-pub(crate) fn encode_reply(text: &str, in_reply_to: &str) -> Result<Vec<u8>, String> {
-    if in_reply_to.is_empty() {
+/// The body to send for a text, which needs an envelope only for what goes with it:
+/// the message it answers, and a timer.
+///
+/// # Errors
+/// When `in_reply_to` is there and empty, or what has an envelope is too large.
+pub(crate) fn encode_text(
+    text: &str,
+    in_reply_to: Option<&str>,
+    timer: Option<Timer>,
+) -> Result<Vec<u8>, String> {
+    if in_reply_to == Some("") {
         return Err("a reply names the message it answers".into());
     }
-    let body = message_types::encode_reply(&ContentId::new(in_reply_to), text)
-        .map_err(|e| e.to_string())?;
-    check_len(body)
+    let in_reply_to = in_reply_to.map(ContentId::new);
+    let body = match (timer, &in_reply_to) {
+        (None, None) => return Ok(text.as_bytes().to_vec()),
+        (None, Some(id)) => message_types::encode_reply(id, text),
+        (Some(timer), id) => message_types::encode_timed(
+            message_types::TEXT,
+            text.as_bytes(),
+            id.as_ref(),
+            None,
+            timer,
+        ),
+    };
+    check_len(body.map_err(|e| e.to_string())?)
 }
 
-/// The body to send for `typed`.
+/// The body to send for `typed`, which disappears where there is a `timer`.
 ///
 /// # Errors
 /// When `typed` names no content type, or text, which goes out without an
 /// envelope, or is too large.
-pub(crate) fn encode(typed: &Typed) -> Result<Vec<u8>, String> {
+pub(crate) fn encode(typed: &Typed, timer: Option<Timer>) -> Result<Vec<u8>, String> {
     match typed.content_type.as_str() {
         "" => return Err("the content type is empty".into()),
         message_types::TEXT => return Err("send text with send_message".into()),
         _ => {}
     }
-    let body = message_types::encode_content(
-        &typed.content_type,
-        &typed.payload,
-        typed.in_reply_to.as_deref().map(ContentId::new).as_ref(),
-        typed.fallback.as_deref(),
-    )
-    .map_err(|e| e.to_string())?;
-    check_len(body)
+    let (content_type, payload) = (&typed.content_type, &typed.payload);
+    let in_reply_to = typed.in_reply_to.as_deref().map(ContentId::new);
+    let (in_reply_to, fallback) = (in_reply_to.as_ref(), typed.fallback.as_deref());
+    let body = match timer {
+        None => message_types::encode_content(content_type, payload, in_reply_to, fallback),
+        Some(timer) => {
+            message_types::encode_timed(content_type, payload, in_reply_to, fallback, timer)
+        }
+    };
+    check_len(body.map_err(|e| e.to_string())?)
+}
+
+/// The text `old` in other words: what it answers, and its timer, stay.
+pub(crate) fn reworded(old: &[u8], text: &str) -> Vec<u8> {
+    let in_reply_to = read_text(old).in_reply_to;
+    let in_reply_to = in_reply_to.as_deref().filter(|id| !id.is_empty());
+    encode_text(text, in_reply_to, timer(old)).unwrap_or_else(|_| text.as_bytes().to_vec())
+}
+
+/// What is left of a body once its author deleted it: what type it had, and its
+/// timer.
+pub(crate) fn emptied(old: &[u8]) -> Vec<u8> {
+    let left = match read(old) {
+        Body::Text(_) => encode_text("", None, timer(old)),
+        Body::Typed(Typed { content_type, .. }) => encode(
+            &Typed {
+                content_type,
+                payload: Vec::new(),
+                fallback: None,
+                in_reply_to: None,
+            },
+            timer(old),
+        ),
+    };
+    left.unwrap_or_default()
 }
 
 fn check_len(body: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -134,7 +187,7 @@ mod tests {
 
     #[test]
     fn typed_content_reads_back_as_sent() {
-        assert_eq!(read(&encode(&image()).unwrap()), Body::Typed(image()));
+        assert_eq!(read(&encode(&image(), None).unwrap()), Body::Typed(image()));
     }
 
     #[test]
@@ -153,9 +206,28 @@ mod tests {
             text: "hi raya".into(),
             in_reply_to: Some("a1b2".into()),
         };
-        let body = encode_reply("hi raya", "a1b2").unwrap();
+        let body = encode_text("hi raya", Some("a1b2"), None).unwrap();
         assert_eq!(read(&body), Body::Text(text));
-        assert!(encode_reply("hi raya", "").is_err());
+        assert!(encode_text("hi raya", Some(""), None).is_err());
+    }
+
+    #[test]
+    fn a_timer_goes_with_text_and_typed_content() {
+        let hour = Timer {
+            seconds: 3600,
+            set_at: 42,
+        };
+        let text = encode_text("hi raya", None, Some(hour)).unwrap();
+        assert_eq!(read_text(&text).text, "hi raya");
+        let typed = encode(&image(), Some(hour)).unwrap();
+        assert_eq!(read(&typed), Body::Typed(image()));
+        assert_eq!([timer(&text), timer(&typed)], [Some(hour), Some(hour)]);
+
+        assert_eq!(encode_text("hi raya", None, None).unwrap(), b"hi raya");
+        let never = Timer { seconds: 0, ..hour };
+        for body in [b"hi raya".to_vec(), encode(&image(), Some(never)).unwrap()] {
+            assert_eq!(timer(&body), None);
+        }
     }
 
     #[test]
@@ -178,8 +250,8 @@ mod tests {
             payload: vec![0; len],
             ..image()
         };
-        assert!(encode(&sized(MAX_BODY - 200)).is_ok());
-        assert!(encode(&sized(MAX_BODY)).is_err());
+        assert!(encode(&sized(MAX_BODY - 200), None).is_ok());
+        assert!(encode(&sized(MAX_BODY), None).is_err());
     }
 
     #[test]
@@ -189,7 +261,7 @@ mod tests {
                 content_type: content_type.into(),
                 ..image()
             };
-            assert!(encode(&typed).is_err());
+            assert!(encode(&typed, None).is_err());
         }
     }
 }
