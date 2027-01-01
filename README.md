@@ -28,6 +28,7 @@ The aim is to stay compatible with the original. A change that the people you ch
 | **Hiding where messages come from**: `anonymity` in `init`'s config, off unless asked for. At `"required"`, a payload over 2,600 bytes goes out in parts that only this fork puts together | Short messages arrive as ever. **With someone who has it at `"required"`, they can't start a chat or receive a long message**: they don't see what came in parts |
 | **Running a group**: `set_group_metadata` renames it, `remove_group_members` takes people out, and `list_pending_group_changes` and `group_change_failed` tell what became of a change | They see the new name, and who was removed is out |
 | **Admins**: `set_member_role`, `set_invite_policy`, `own_role`, `invite_policy` and a member's `role`. Whoever makes a group is its admin. libchat has no roles, so they travel in a part of the group's data that it skips | **Their app knows no roles.** They can rename the group, invite and remove whoever they are, and our members follow. Where everybody runs this fork, each installation refuses what its author had no right to do. Only an admin can invite someone who uses the original |
+| **Several computers for one account, and a backup**: `save_backup`, `restore_backup`, `list_devices`, `remove_device` and `rejoin_account`. Each start of the original takes every other installation off the account; ours takes off only one whose keys are lost. Members invite a person's new computer to their groups by themselves, through a group proposal of ours (`0xFF04`, and the account's log in `0xFF03`) that is used only where everybody's app knows it | They write to somebody with two computers as to anyone. **A direct chat with them is open only on the computers the person had when it began**, and on a new one it starts anew. In a group with them, only an admin's app can let a new computer in. Anyone who reads the log can tell how many computers an account has |
 | **Leaving a group for good**: `leave_group`. libchat has no such thing, so it is a signed request of ours, on which a member's installation removes who asked. `left` tells it from being removed | Their app ignores the request and applies the removal. **With nobody but them left in the group, it goes on listing who left** |
 | **Groups.** Not a change of ours: libchat changed its group protocol after the original's 0.4.1, and this fork follows libchat's development version | **Groups don't work with release 0.4.1.** Its people join a group made here, but neither side gets the other's messages, and ours can't join a group made there. Direct chats work |
 
@@ -113,6 +114,13 @@ directory, so the address `get_address` reports and the name `set_display_name`
 gives it outlive a restart. libchat's state is beside it, in `identity.db`, so
 conversations go on too, and what was sent meanwhile is fetched from the
 network. Both are obfuscated there, not encrypted.
+
+An account can run on several computers. `save_backup` writes it to a file under a
+passphrase, and `restore_backup` runs it from that file on another computer, or on a
+new one after the old was lost. Each computer is an installation of its own, with its
+own conversation keys: the file holds the account's key, the messages and the labels,
+and the other members' apps let the new computer in to the conversations. Read state
+isn't shared, and what was written between the backup and then is not recovered.
 
 `create_account` adds further accounts, which run beside that one over the same
 delivery node. One that is kept lives in `accounts/<address>` in the instance

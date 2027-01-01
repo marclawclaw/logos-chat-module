@@ -1595,7 +1595,8 @@ fn an_admin_runs_a_group() {
     hear_each_other(&convo, &paxs, "before");
     group::remove_members(&as_raya(), &[&pax]).unwrap();
     wait_for("the end", || {
-        (actions::get_conversation_status(&as_pax) == "closed").then_some(())
+        let is_told = conversation(&paxs)?.own_role.is_empty();
+        (is_told && actions::get_conversation_status(&as_pax) == "closed").then_some(())
     });
     for handle in [&convo, &rayas] {
         wait_for_roster(handle, &[(&saro, "admin"), (&raya, "admin")]);
@@ -1833,4 +1834,310 @@ fn a_change_that_cannot_be_made_any_more_is_reported() {
         events_of("group_change_failed", &convo),
         [json!([convo, "role", raya, "only an admin can do that"])]
     );
+}
+
+// ── Several computers, and a backup ──────────────────────────────────────────
+
+const PASSPHRASE: &str = "correct horse battery";
+
+fn backup_of(instance: &Instance, account: &str) -> PathBuf {
+    static MADE: AtomicUsize = AtomicUsize::new(0);
+    let name = format!("{}.backup", MADE.fetch_add(1, Ordering::SeqCst));
+    let path = instance.dir.path().join(name);
+    save_backup(account, &path, PASSPHRASE).unwrap();
+    path
+}
+
+/// The account of `backup` on a second computer, which only these tests can look at:
+/// the module under test is the first one.
+fn second_computer(instance: &Instance, backup: &Path) -> Peer {
+    let dir = tempfile::tempdir().unwrap();
+    let link = Link::new(dir.path(), &instance.registry_url, &instance.network);
+    let chat_db = dir.path().join(CHAT_DB);
+    crate::backup::read(backup, PASSPHRASE, &chat_db, |_| db_key(dir.path())).unwrap();
+    let home = Home::Primary(dir.path().to_owned());
+    let chat_db = home.open_chat_db().unwrap();
+    Peer {
+        account: start(&link.wiring, home, chat_db).unwrap(),
+        _link: link,
+        _dir: dir,
+    }
+}
+
+impl Peer {
+    fn devices(&self) -> Vec<crate::Device> {
+        self.account.with_display(|d| d.devices.list())
+    }
+
+    fn is_in(&self, convo_id: &str) -> bool {
+        self.account.with_display(|d| {
+            let session = d.state.chats.get(convo_id);
+            session.is_some_and(|session| !session.history_only)
+        })
+    }
+
+    /// Every text of the conversation with whether the account wrote it.
+    fn texts(&self, convo_id: &str) -> Vec<(bool, String)> {
+        self.account.with_display(|d| {
+            let messages = d.state.chats.get(convo_id).map(|s| &s.messages);
+            let messages = messages.into_iter().flatten();
+            messages.map(|m| (m.from_self, m.content.clone())).collect()
+        })
+    }
+}
+
+#[test]
+fn a_restored_account_is_let_back_in_and_reads_its_history() {
+    let instance = Instance::new();
+    let raya = instance.peer();
+    let _running = instance.start();
+    let saro = actions::get_address();
+    set_display_name(&primary(), "Saro").unwrap();
+    let convo = meet(&raya);
+
+    let laptop = second_computer(&instance, &backup_of(&instance, &saro));
+
+    assert_eq!(laptop.address(), saro);
+    assert_eq!(laptop.account.with_display(|d| d.own_name.clone()), "Saro");
+    assert!(!laptop.is_in(&convo), "until somebody lets it in");
+    let before = [(true, "ahoy".to_owned()), (false, "hi there".to_owned())];
+    assert_eq!(laptop.texts(&convo), before);
+    wait_for("the first computer to notice", || {
+        raised("devices_changed", &saro).then_some(())
+    });
+    let here = devices::list(&saro);
+    assert_eq!(here.len(), 2);
+    assert!(here[0].own && !here[1].own);
+    assert_eq!(laptop.devices()[1].id, here[1].id);
+    assert!(laptop.devices()[1].own);
+    wait_for("the invite back", || laptop.is_in(&convo).then_some(()));
+
+    laptop.send(&convo, "from the laptop");
+    wait_for("the peer to hear the laptop", || {
+        raya.heard(&convo)
+            .contains(&"from the laptop".into())
+            .then_some(())
+    });
+    let own = wait_for("the message on the first computer", || {
+        messages(&convo)
+            .into_iter()
+            .find(|m| m.content == "from the laptop")
+    });
+    assert!(own.from_self && own.sender.is_none());
+    send(&convo, "from the desktop");
+    raya.send(&convo, "I hear both");
+    wait_for("both on the laptop", || {
+        (laptop.texts(&convo).len() == 4).then_some(())
+    });
+    let after: BTreeSet<_> = laptop.texts(&convo).split_off(2).into_iter().collect();
+    assert_eq!(
+        after,
+        BTreeSet::from([
+            (true, "from the desktop".to_owned()),
+            (false, "I hear both".to_owned())
+        ])
+    );
+    // One line for each person, whatever they run.
+    let people = BTreeSet::from([saro.clone(), raya.address()]);
+    let listed = list_group_members(&convo.clone().into());
+    assert_eq!(listed.len(), 2);
+    assert!(listed
+        .iter()
+        .all(|m| people.contains(&m.address) && !m.pending));
+}
+
+#[test]
+fn a_conversation_started_on_one_computer_is_on_the_other() {
+    let instance = Instance::new();
+    let raya = instance.peer();
+    let _running = instance.start();
+    let laptop = second_computer(&instance, &backup_of(&instance, &actions::get_address()));
+    wait_for("the first computer to notice", || {
+        (devices::list(&actions::get_address()).len() == 2).then_some(())
+    });
+
+    let convo = create_conversation(&primary(), &raya.address()).unwrap();
+    send(&convo, "ahoy");
+
+    wait_for("the text on the other computer", || {
+        (laptop.texts(&convo) == [(true, "ahoy".to_owned())]).then_some(())
+    });
+    let peer = laptop
+        .account
+        .with_display(|d| d.state.chats[&convo].peer.clone());
+    assert_eq!(peer, Some(raya.address()), "not the account itself");
+}
+
+#[test]
+fn a_computer_that_was_removed_stops_writing_until_it_is_brought_back() {
+    let instance = Instance::new();
+    let raya = instance.peer();
+    let running = instance.start();
+    let saro = actions::get_address();
+    let convo = meet(&raya);
+    let laptop = second_computer(&instance, &backup_of(&instance, &saro));
+    wait_for("the invite back", || laptop.is_in(&convo).then_some(()));
+    let here = devices::list(&saro)[0].id.clone();
+
+    let own = devices::remove(&find_named(&saro).unwrap(), &here);
+    assert!(refusal(own).contains("you are on"));
+    let unknown = devices::remove(&find_named(&saro).unwrap(), "ab12");
+    assert_eq!(refusal(unknown), "the account has no such installation");
+    devices::remove(&laptop.account, &here).unwrap();
+
+    wait_for("the news here", || list()[0].device_removed.then_some(()));
+    assert!(devices::list(&saro).iter().all(|d| !d.own));
+    let sent = send_message(&convo.clone().into(), "still here?");
+    assert!(refusal(sent).contains("removed from the account"));
+    assert!(create_conversation(&primary(), &raya.address()).is_err());
+    assert_eq!(messages(&convo).len(), 2, "what was said can be read");
+
+    instance.registry.refuse(&saro);
+    assert!(rejoin(&running.wiring, &saro).is_err());
+    assert_eq!(messages(&convo).len(), 2);
+    assert!(list()[0].device_removed);
+    instance.registry.refused.lock().unwrap().clear();
+    rejoin(&running.wiring, &saro).unwrap();
+
+    assert!(!list()[0].device_removed && list()[0].primary);
+    assert_eq!(messages(&convo).len(), 2);
+    assert_ne!(devices::list(&saro).last().unwrap().id, here);
+    wait_for("the invite back here", || {
+        conversation(&convo)
+            .is_some_and(|c| !c.history_only)
+            .then_some(())
+    });
+    send(&convo, "here again");
+    wait_for("the peer to hear it", || {
+        raya.heard(&convo)
+            .contains(&"here again".into())
+            .then_some(())
+    });
+}
+
+#[test]
+fn a_backup_takes_the_place_of_an_unused_account_only() {
+    let instance = Instance::new();
+    let raya = instance.peer();
+    let backup = {
+        let dir = instance.dir.path().join("lost");
+        fs::create_dir_all(&dir).unwrap();
+        let link = Link::new(&dir, &instance.registry_url, &instance.network);
+        let _lost = Running::start(&dir, link);
+        meet(&raya);
+        backup_of(&instance, &actions::get_address())
+    };
+
+    let running = instance.start();
+    let unused = actions::get_address();
+    let restored = restore_backup(&running.wiring, &backup, PASSPHRASE).unwrap();
+
+    assert_ne!(restored, unused);
+    assert_eq!(addresses(), [restored.clone()]);
+    assert_eq!(actions::get_address(), restored);
+    let conversations = list_conversations();
+    assert_eq!(conversations.len(), 1);
+    assert!(conversations[0].history_only);
+    let refused = restore_backup(&running.wiring, &backup, PASSPHRASE);
+    assert_eq!(
+        refused.unwrap_err().to_string(),
+        "the account runs here already"
+    );
+    drop(running);
+
+    // After a restart it is the same one, and goes beside an account that is used.
+    let running = instance.start();
+    assert_eq!(addresses(), [restored.clone()]);
+    let raya_backup = {
+        let path = instance.dir.path().join("raya.backup");
+        let chat_db = raya.account.home.open_chat_db().unwrap();
+        crate::backup::write(&chat_db, &path, PASSPHRASE).unwrap();
+        path
+    };
+    let raya_here = restore_backup(&running.wiring, &raya_backup, PASSPHRASE).unwrap();
+    assert_eq!(raya_here, raya.address());
+    assert_eq!(addresses(), [restored, raya_here.clone()]);
+    assert!(instance.account_dir(&raya_here).join(CHAT_DB).exists());
+
+    // Taken off the account again, so the other computer is alone.
+    wait_for("both of Raya's", || {
+        (raya.devices().len() == 2).then_some(())
+    });
+    remove(&running.wiring, &raya_here).unwrap();
+    wait_for("only the other", || {
+        (raya.devices().len() == 1).then_some(())
+    });
+    assert!(!raya.account.with_display(|d| d.devices.is_removed()));
+}
+
+#[test]
+fn a_backup_that_cannot_be_used_changes_nothing() {
+    let instance = Instance::new();
+    let running = instance.start();
+    let saro = actions::get_address();
+    let temporary = create(&running.wiring, "", true).unwrap();
+    let at = |name: &str| instance.dir.path().join(name);
+    let refused = |outcome: Result<(), CoreError>, why: &str| {
+        let refusal = refusal(outcome);
+        assert!(refusal.contains(why), "{refusal}");
+    };
+
+    refused(save_backup(&saro, &at("a"), "too short"), "12 characters");
+    refused(
+        save_backup(&saro, Path::new("a"), PASSPHRASE),
+        "absolute path",
+    );
+    refused(
+        save_backup(&saro, &at("none/a"), PASSPHRASE),
+        "can't be written",
+    );
+    refused(save_backup(&temporary, &at("a"), PASSPHRASE), "temporary");
+    save_backup(&saro, &at("a"), PASSPHRASE).unwrap();
+    refused(save_backup(&saro, &at("a"), PASSPHRASE), "exists already");
+    let bytes = fs::read(at("a")).unwrap();
+    assert!(!bytes.starts_with(b"SQLite"), "encrypted");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(at("a")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    let files = instance.files();
+    let restore = |path: PathBuf, key: &str| restore_backup(&running.wiring, &path, key).map(drop);
+    refused(
+        restore(at("a"), "another passphrase"),
+        "passphrase is wrong",
+    );
+    refused(restore(at("none"), PASSPHRASE), "can't be read");
+    fs::write(at("b"), "a letter").unwrap();
+    refused(restore(at("b"), PASSPHRASE), "not a backup");
+    fs::remove_file(at("b")).unwrap();
+    // One of somebody else, which the registry doesn't let in.
+    let raya = instance.peer();
+    let chat_db = raya.account.home.open_chat_db().unwrap();
+    crate::backup::write(&chat_db, &at("c"), PASSPHRASE).unwrap();
+    instance.registry.refuse(&raya.address());
+    assert!(restore(at("c"), PASSPHRASE).is_err());
+    fs::remove_file(at("c")).unwrap();
+
+    assert_eq!(addresses(), [saro, temporary]);
+    assert_eq!(instance.files(), files);
+}
+
+#[test]
+fn an_account_whose_replacement_was_cut_short_is_still_there() {
+    let instance = Instance::new();
+    let saro = {
+        let _running = instance.start();
+        actions::get_address()
+    };
+    let dir = instance.dir.path();
+    move_databases(dir, &dir.join(REPLACED)).unwrap();
+
+    finish_replacing(dir).unwrap();
+    let _running = instance.start();
+
+    assert_eq!(actions::get_address(), saro);
+    assert!(!dir.join(REPLACED).exists());
 }

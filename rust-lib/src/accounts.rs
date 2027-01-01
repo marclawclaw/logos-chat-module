@@ -8,6 +8,7 @@
 
 use std::fmt;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -20,10 +21,12 @@ use crossbeam_channel::{Receiver, Sender};
 use logos_account::{Account, AccountAddr};
 use rusqlite::Connection;
 
-use crate::actions::{self, CoreError, InitError};
+use crate::actions::{self, CoreError, InitError, IDENTITY_DB};
+use crate::backup;
 use crate::catch_up::{CatchUp, Feed, Live};
 use crate::delivery::{Node, SdkDelivery, SdkPublisher, Sent, Subscriber, Subscribes};
 use crate::delivery_module::MessageReceivedEvent;
+use crate::devices::{self, Devices};
 use crate::inbound::{self, Consumer};
 use crate::module::Client;
 use crate::persistence::{self, AppState};
@@ -104,10 +107,10 @@ impl Home {
     /// Opens the account's `chat.db`.
     pub(crate) fn open_chat_db(&self) -> Result<Connection, InitError> {
         match self.dir() {
-            Some(dir) => persistence::open(&dir.join("chat.db"), &db_key(dir)),
+            Some(dir) => persistence::open(&dir.join(CHAT_DB), &db_key(dir)),
             None => persistence::open_in_memory(),
         }
-        .map_err(|e| InitError::Internal(format!("open chat.db failed: {e}")))
+        .map_err(|e| InitError::Internal(format!("open {CHAT_DB} failed: {e}")))
     }
 }
 
@@ -116,6 +119,44 @@ impl Home {
 /// future enhancement.
 pub(crate) fn db_key(dir: &Path) -> String {
     format!("rust-chat-{}", dir.display().to_string().replace('/', "_"))
+}
+
+const CHAT_DB: &str = "chat.db";
+
+/// Where a directory keeps an account's databases while others take their place.
+const REPLACED: &str = ".replaced";
+
+/// Moves the databases of one account, and the files SQLite keeps beside them, from
+/// one directory to another.
+fn move_databases(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    // `chat.db` goes last, so that where it is, the rest is too.
+    for db in [IDENTITY_DB, CHAT_DB] {
+        for suffix in ["-wal", "-shm", "-journal", ""] {
+            let name = format!("{db}{suffix}");
+            match fs::rename(from.join(&name), to.join(&name)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Completes a [`replace`] that was cut short: the new databases stay if they got to
+/// `dir`, and the old ones come back otherwise.
+pub(crate) fn finish_replacing(dir: &Path) -> Result<(), InitError> {
+    let replaced = dir.join(REPLACED);
+    if !replaced.exists() {
+        return Ok(());
+    }
+    let finished = match dir.join(CHAT_DB).exists() {
+        true => Ok(()),
+        false => move_databases(&replaced, dir),
+    };
+    finished
+        .and_then(|()| fs::remove_dir_all(&replaced))
+        .map_err(|e| InitError::Internal(format!("clearing {} failed: {e}", replaced.display())))
 }
 
 /// An account's client and the workers on it (client lock).
@@ -146,6 +187,8 @@ pub(crate) struct Display {
     /// The account's own name, as its log last published it, so the account's
     /// own address is never read back from the registry.
     pub own_name: String,
+    /// The computers that run the account.
+    pub devices: Devices,
 }
 
 /// An account this module runs.
@@ -266,6 +309,7 @@ impl ChatAccount {
             display_name: self.with_display(|d| d.own_name.clone()),
             primary: self.is_primary(),
             temporary: self.home == Home::Memory,
+            device_removed: self.with_display(|d| d.devices.is_removed()),
             error: None,
         }
     }
@@ -508,6 +552,7 @@ pub(crate) fn list() -> Vec<AccountInfo> {
             display_name: String::new(),
             primary: false,
             temporary: false,
+            device_removed: false,
             error: Some(reason.clone()),
         })
         .collect();
@@ -563,7 +608,7 @@ fn make(
     persistence::save_account_seed(&chat_db, &signing_key.seed())?;
     let account = start(wiring, home.clone(), chat_db)?;
     if !name.is_empty() {
-        if let Err(e) = actions::publish_display_name(&account, name) {
+        if let Err(e) = actions::set_display_name(&account, name) {
             account.end(Topics::Unsubscribe);
             return Err(e);
         }
@@ -574,6 +619,14 @@ fn make(
 /// Ends the account at `address` and erases what it kept on disk. The primary
 /// one cannot be removed.
 pub(crate) fn remove(wiring: &Wiring, address: &str) -> Result<(), CoreError> {
+    if let Ok(account) = find_named(address) {
+        if matches!(account.home, Home::Kept(_)) {
+            if let Err(e) = devices::give_up_own(&account) {
+                // Another computer can still do it.
+                tracing::warn!("taking this computer off the account failed: {e}");
+            }
+        }
+    }
     let address = AccountAddr::from_str(address).map_err(|_| CoreError::NoAccount)?;
     let dir = {
         let mut directory = directory_mut();
@@ -601,6 +654,152 @@ pub(crate) fn remove(wiring: &Wiring, address: &str) -> Result<(), CoreError> {
     };
     crate::emit_accounts_changed();
     erased
+}
+
+// ── Backups ──────────────────────────────────────────────────────────────────
+
+/// Writes the account at `address` to the new file `to`, encrypted under
+/// `passphrase`.
+pub(crate) fn save_backup(address: &str, to: &Path, passphrase: &str) -> Result<(), CoreError> {
+    let account = find_named(address)?;
+    if account.home == Home::Memory {
+        return Err(CoreError::TemporaryAccount);
+    }
+    // A connection of its own, so the account goes on while a long history is copied.
+    backup::write(&account.home.open_chat_db()?, to, passphrase)?;
+    tracing::info!("saved a backup of an account");
+    Ok(())
+}
+
+/// Starts the account in the backup `from` as a new installation of it, in place of
+/// the primary account when nobody has used that yet, and beside the others
+/// otherwise. Returns its address.
+pub(crate) fn restore_backup(
+    wiring: &Wiring,
+    from: &Path,
+    passphrase: &str,
+) -> Result<String, CoreError> {
+    let unused = find(None)
+        .ok()
+        .filter(|primary| {
+            primary.with_display(|d| d.state.chats.is_empty() && d.state.deleted.is_empty())
+        })
+        .map(|primary| primary.account.clone());
+    let new_dir = |address: &AccountAddr| match &unused {
+        Some(_) => wiring.instance_dir.clone(),
+        None => wiring.accounts_dir().join(address.to_string()),
+    };
+    let account = with_staging(wiring, |staging| {
+        let chat_db = staging.join(CHAT_DB);
+        let address = backup::read(from, passphrase, &chat_db, |a| db_key(&new_dir(a)))?;
+        if list().iter().any(|a| a.address == address.to_string()) {
+            return Err(CoreError::AccountExists);
+        }
+        if let Some(primary) = &unused {
+            return replace(wiring, primary, staging);
+        }
+        let dir = new_dir(&address);
+        let started = move_databases(staging, &dir)
+            .map_err(|e| InitError::Internal(format!("writing {} failed: {e}", dir.display())))
+            .and_then(|()| start_kept(wiring, &address, dir.clone()));
+        if started.is_err() {
+            if let Err(e) = erase(&dir) {
+                tracing::error!("{e}");
+            }
+        }
+        let account = started?;
+        add(account.clone());
+        Ok(account)
+    })?;
+    tracing::info!("restored an account from a backup");
+    crate::emit_accounts_changed();
+    Ok(account.address.to_string())
+}
+
+/// Has the account at `address`, which another computer removed this one from, run
+/// here again as a new installation.
+pub(crate) fn rejoin(wiring: &Wiring, address: &str) -> Result<(), CoreError> {
+    let account = find_named(address)?.account.clone();
+    if !account.with_display(|d| d.devices.is_removed()) {
+        return Err(CoreError::DeviceNotRemoved);
+    }
+    let dir = account.home.dir().ok_or(CoreError::TemporaryAccount)?;
+    with_staging(wiring, |staging| {
+        let chat_db = staging.join(CHAT_DB);
+        backup::create_private(&chat_db)
+            .map_err(|e| CoreError::Internal(format!("writing {CHAT_DB} failed: {e}")))?;
+        let old = account.home.open_chat_db()?;
+        persistence::copy_for_new_installation(&old, &chat_db, &db_key(dir))?;
+        drop(old);
+        replace(wiring, &account, staging)
+    })?;
+    tracing::info!("an account is back after it was removed here");
+    crate::emit_accounts_changed();
+    Ok(())
+}
+
+/// Runs `f` with an empty directory for databases that are still being made.
+fn with_staging<T>(
+    wiring: &Wiring,
+    f: impl FnOnce(&Path) -> Result<T, CoreError>,
+) -> Result<T, CoreError> {
+    let staging = wiring.instance_dir.join(".restoring");
+    let clear = || match fs::remove_dir_all(&staging) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    clear()
+        .and_then(|()| fs::create_dir_all(&staging))
+        .map_err(|e| CoreError::Internal(format!("cannot use {}: {e}", staging.display())))?;
+    let done = f(&staging);
+    if let Err(e) = clear() {
+        tracing::error!("clearing up after a backup failed: {e}");
+    }
+    done
+}
+
+/// Ends the account `old` and starts the one in `staging` in its directory. Goes back
+/// to the old one when that fails.
+fn replace(
+    wiring: &Wiring,
+    old: &Arc<ChatAccount>,
+    staging: &Path,
+) -> Result<Arc<ChatAccount>, CoreError> {
+    let dir = old.home.dir().ok_or(CoreError::TemporaryAccount)?;
+    let replaced = dir.join(REPLACED);
+    let at = {
+        let mut directory = directory_mut();
+        let at = directory.running.iter().position(|a| Arc::ptr_eq(a, old));
+        let at = at.ok_or(CoreError::NoAccount)?;
+        directory.running.remove(at);
+        at
+    };
+    let known = old.with_display(|d| d.devices.clone());
+    old.end(Topics::Unsubscribe);
+    let open = || start(wiring, old.home.clone(), old.home.open_chat_db()?);
+    let started = move_databases(dir, &replaced)
+        .and_then(|()| move_databases(staging, dir))
+        .map_err(|e| InitError::Internal(format!("replacing the account failed: {e}")))
+        .and_then(|()| open());
+    let (running, outcome) = match started {
+        Ok(account) => {
+            if let Err(e) = fs::remove_dir_all(&replaced) {
+                tracing::error!("erasing the account this one replaced failed: {e}");
+            }
+            (account.clone(), Ok(account))
+        }
+        Err(e) => {
+            move_databases(dir, staging)
+                .map_err(|e| CoreError::Internal(format!("clearing the new account: {e}")))?;
+            finish_replacing(dir)?;
+            let account = open()?;
+            // What the log said before still holds where it can't be read now.
+            account.with_display_mut(|d| d.devices.keep_newer(known));
+            (account, Err(e.into()))
+        }
+    };
+    directory_mut().running.insert(at, running);
+    outcome
 }
 
 /// What a directory being erased is renamed to, so that one cut short is
@@ -676,6 +875,7 @@ fn start_kept(
     address: &AccountAddr,
     dir: PathBuf,
 ) -> Result<Arc<ChatAccount>, InitError> {
+    finish_replacing(&dir)?;
     let home = Home::Kept(dir);
     let chat_db = home.open_chat_db()?;
     // Starting without its key would make another account under this name.

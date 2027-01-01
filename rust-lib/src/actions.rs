@@ -6,7 +6,7 @@
 //! the two can't deadlock. `lib.rs` invokes these from the `ChatModule` trait
 //! implementation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,10 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use account_log::{
-    AccountEntry, AccountLog, AccountLogDraft, AccountLogError, Context, Ed25519SigningKey,
-    EntryData,
-};
+use account_log::{AccountLog, Context, Ed25519SigningKey};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use components::{CachedAuth, HttpAuthClient};
@@ -41,6 +38,7 @@ use crate::anonymity::{self, Anonymity};
 use crate::catch_up::Feed;
 use crate::content::{self, Body, Text, Typed};
 use crate::delivery::{delivery_outcome, DeliveryModuleNode};
+use crate::devices::{self, Devices};
 use crate::display_name::DisplayNameError;
 use crate::group::{self, Details, Membership};
 use crate::mix_parts;
@@ -58,7 +56,7 @@ const DEFAULT_REGISTRY_URL: &str = "https://devnet.chat-kc.logos.co";
 const REGISTRY_URL_ENV: &str = "LOGOS_CHAT_CONTACT_REGISTRY_URL";
 
 /// libchat's database, beside `chat.db`.
-const IDENTITY_DB: &str = "identity.db";
+pub(crate) const IDENTITY_DB: &str = "identity.db";
 
 /// The entry of an account's log that says its installation reads DirectV2
 /// conversations. Logos' released chat app doesn't, and its account logs don't
@@ -81,7 +79,9 @@ const DELIVERY_CONFIG_PATH_ENV: &str = "LOGOS_CHAT_DELIVERY_CONFIG_PATH";
 
 /// How long a held account log confirms a peer's signer before re-fetching,
 /// and so how long a revoked signer can still pass.
-const AUTH_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+/// A new installation of a contact is noticed when its account's log is read anew, so
+/// this is also how long that takes.
+const AUTH_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
 use crate::module::{
     now_ms, short_label, with_node, with_node_mut, Client, DeliveryState, DeliveryStateKind,
@@ -89,7 +89,7 @@ use crate::module::{
 };
 use crate::names::Names;
 use crate::persistence::{
-    self, display_message, AppState, ChatSession, ConversationKind, MessageStates,
+    self, display_message, AppState, ChatSession, ConversationKind, LastInstallation, MessageStates,
 };
 use crate::privacy::Scope;
 
@@ -102,6 +102,16 @@ pub(crate) enum CoreError {
     NoAccount,
     #[error("the primary account cannot be removed")]
     PrimaryAccount,
+    #[error("the account runs here already")]
+    AccountExists,
+    #[error("a temporary account cannot be backed up")]
+    TemporaryAccount,
+    #[error("the account has no such installation")]
+    NoDevice,
+    #[error("this computer was removed from the account on another one")]
+    DeviceRemoved,
+    #[error("this computer is not removed from the account")]
+    DeviceNotRemoved,
     #[error("the account did not start: {0}")]
     Start(#[from] InitError),
     #[error("conversation not found")]
@@ -220,6 +230,7 @@ pub(crate) fn initialize(anonymity: Option<Anonymity>) -> Result<ModuleState, In
     // node exists; otherwise a partial init would strand a started, unowned node
     // with no workers and no way to stop it. Building the client subscribes the
     // core's inbound addresses, which queue on `subscribe_rx` until the node starts.
+    accounts::finish_replacing(&wiring.instance_dir)?;
     let home = Home::Primary(wiring.instance_dir.clone());
     let chat_db = home.open_chat_db()?;
     let primary = accounts::start(&wiring, home, chat_db)?;
@@ -325,6 +336,7 @@ pub(crate) fn open_account(
             state,
             chat_db: Some(chat_db),
             own_name: start.name,
+            devices: start.devices,
         },
     );
     Ok((account, events))
@@ -468,17 +480,17 @@ struct Start<P> {
     installation: Installation,
     /// The name the account's log gives it, empty for none.
     name: String,
+    devices: Devices,
 }
 
 /// Run as the account kept in `chat.db` and the installation kept in `store`,
 /// making and keeping whichever is not there yet. The account's log is published
-/// only when it doesn't endorse that installation alone, or doesn't say that it
-/// reads DirectV2: at the first launch, and for a profile from before installations
-/// were kept, whose every launch made one.
+/// only when it doesn't endorse that installation, or doesn't say that it reads
+/// DirectV2, as at the first launch.
 ///
-/// The earlier installations are revoked because a new conversation adds every
-/// installation the log endorses, and fails when one has no key package left on
-/// the registry.
+/// The log endorses the account's installations on other computers too, which stay. An
+/// installation that the log revoked is not endorsed again: somebody removed this
+/// computer from the account, and has to bring it back (`accounts::rejoin`).
 ///
 /// With an installation the log has already endorsed, a launch needs no registry.
 fn start_installation<P>(
@@ -516,6 +528,8 @@ where
             "{IDENTITY_DB} belongs to another account than chat.db"
         )));
     }
+    let key = Ed25519VerifyingKey::from_canonical_slice(installation.signer_key().as_bytes())
+        .map_err(|e| failed("read installation key", &e))?;
 
     let mut resolver = AccountResolver::new(provider);
     let log = match resolver.resolve(&addr) {
@@ -529,6 +543,7 @@ where
                 account,
                 installation,
                 name,
+                devices: Devices::of(&key, None),
             });
         }
     };
@@ -537,18 +552,29 @@ where
     persistence::save_account_name(chat_db, &name)
         .map_err(|e| failed("write account to chat.db", &e))?;
 
-    let key = Ed25519VerifyingKey::from_canonical_slice(installation.signer_key().as_bytes())
-        .map_err(|e| failed("read installation key", &e))?;
+    let mut devices = Devices::of(&key, log.map(|log| log.as_ref()));
     let endorsed = log.map_or_else(Vec::new, |log| log.chat_signers());
     let is_announced = log.is_some_and(|log| reads_direct_v2(log.as_ref()));
-    if endorsed != std::slice::from_ref(&key) || !is_announced {
-        let others = match log {
-            Some(log) => signer_entries_except(log.as_ref(), &key)
+    if !devices.is_removed() && !(endorsed.contains(&key) && is_announced) {
+        // The installation that ran here before this one, whose keys are gone. Nobody
+        // can invite it, and it would stay in every conversation.
+        let last = persistence::last_installation(chat_db)
+            .map_err(|e| failed("read account from chat.db", &e))?;
+        let is_gone = |signer: &Ed25519VerifyingKey| match last {
+            _ if !is_new || *signer == key => false,
+            LastInstallation::Known(last) => signer.to_bytes() == last,
+            LastInstallation::None => false,
+            // Each launch of an earlier version of this module revoked every other
+            // installation, so this account ran nowhere else.
+            LastInstallation::Unrecorded => true,
+        };
+        let gone = match log {
+            Some(log) => devices::signer_entries(log.as_ref(), is_gone)
                 .map_err(|e| failed("read account log", &e))?,
             None => Vec::new(),
         };
         let mut update = account.update();
-        for index in others {
+        for index in gone {
             update = update.revoke(index);
         }
         if !endorsed.contains(&key) {
@@ -557,9 +583,12 @@ where
         if !is_announced {
             update = update.endorse_text(DIRECT_V2, "1");
         }
-        update
+        let log = update
             .publish()
+            .map_err(|e| failed("publish account", &e))?
+            .verify(&addr)
             .map_err(|e| failed("publish account", &e))?;
+        devices = Devices::of(&key, Some(&log));
     }
     if is_new {
         // Once its endorsement is out: a kept one is taken for endorsed.
@@ -567,38 +596,14 @@ where
             .save(store)
             .map_err(|e| failed("keep installation", &e))?;
     }
+    persistence::save_installation(chat_db, &key.to_bytes())
+        .map_err(|e| failed("write account to chat.db", &e))?;
     Ok(Start {
         installation,
         account,
         name,
+        devices,
     })
-}
-
-/// The indices of the entries in `log` that endorse a chat signer other than
-/// `own`, which is what a revoke names.
-fn signer_entries_except(
-    log: &AccountLog,
-    own: &Ed25519VerifyingKey,
-) -> Result<Vec<u32>, AccountLogError> {
-    let signers: Vec<[u8; 32]> = log
-        .chat_signers()
-        .iter()
-        .filter(|key| *key != own)
-        .map(|key| key.to_bytes())
-        .collect();
-    // Matched by key alone: only this module writes this account's log, and its
-    // drafts never leave a key live twice, so each key names one entry.
-    Ok(AccountLogDraft::from_log(log)?
-        .live_entries()
-        .into_iter()
-        .filter_map(|live| match live.entry {
-            AccountEntry::Add {
-                data: EntryData::Ed25519Key(key),
-                ..
-            } if signers.contains(key) => Some(live.index),
-            _ => None,
-        })
-        .collect())
 }
 
 /// A set, non-empty environment variable's value.
@@ -943,9 +948,18 @@ fn check_live(account: &ChatAccount, convo_id: &str) -> Result<(), CoreError> {
 
 /// [`check_live`], and fails too for a group the account left or was removed from.
 pub(crate) fn check_open(account: &ChatAccount, convo_id: &str) -> Result<(), CoreError> {
+    check_not_removed(account)?;
     check_live(account, convo_id)?;
     let membership = account.with_display(|d| d.state.chats.get(convo_id).map(|s| s.membership));
     membership.unwrap_or_default().check_open()
+}
+
+/// Fails on a computer that the account removed: nobody would read what it sends.
+fn check_not_removed(account: &ChatAccount) -> Result<(), CoreError> {
+    match account.with_display(|d| d.devices.is_removed()) {
+        true => Err(CoreError::DeviceRemoved),
+        false => Ok(()),
+    }
 }
 
 /// The protocol `convo_id` runs. A client error is logged and reads as
@@ -1005,38 +1019,21 @@ pub(crate) fn display_name(address: &str) -> String {
 /// Publish `name` as the account's own, and raise `display_name_changed` for
 /// its address. The name it already has publishes nothing.
 pub(crate) fn set_display_name(account: &ChatAccount, name: &str) -> Result<(), CoreError> {
-    if publish_display_name(account, name)? {
-        // The name held, not `name`: a later rename can report before this one,
-        // and the last report must name what is held.
-        let held = account.with_display(|d| d.own_name.clone());
-        crate::emit_display_name_changed(&account.address.to_string(), &held);
-    }
-    Ok(())
-}
-
-/// Publish `name` as the account's own. `false` when it has that name already.
-pub(crate) fn publish_display_name(account: &ChatAccount, name: &str) -> Result<bool, CoreError> {
     let name = crate::display_name::validate(name)?;
     // Under the client lock, so two renames publish one after the other and the
     // name held is the one published last.
-    account.with_state(|state| -> Result<bool, CoreError> {
+    account.with_state(|state| {
         if account.with_display(|d| d.own_name == name) {
-            return Ok(false);
+            return Ok(());
         }
-        state.account.update().set_display_name(name).publish()?;
-        account.with_display_mut(|d| {
-            d.own_name = name.to_owned();
-            let saved = d
-                .chat_db
-                .as_ref()
-                .map(|db| persistence::save_account_name(db, name));
-            if let Some(Err(e)) = saved {
-                // Only a start without the registry reads it.
-                tracing::error!("keeping the account's name failed: {e}");
-            }
-        });
+        let signed = state.account.update().set_display_name(name).publish()?;
+        let log = signed
+            .verify(&account.address)
+            .map_err(AccountError::from)?;
+        // Raises it, and whatever another computer wrote before it.
+        devices::heard(account, &log);
         tracing::info!("published a new display name");
-        Ok(true)
+        Ok(())
     })?
 }
 
@@ -1051,6 +1048,7 @@ pub(crate) fn create_conversation(
     account: &ChatAccount,
     peer_address: &str,
 ) -> Result<String, CoreError> {
+    check_not_removed(account)?;
     check_can_send()?;
     let registry = account.with_state(|state| state.registry.clone())?;
     let is_v2 = match peer_address.parse() {
@@ -1109,6 +1107,7 @@ pub(crate) fn create_group_conversation(
     name: &str,
     desc: &str,
 ) -> Result<String, CoreError> {
+    check_not_removed(account)?;
     let chat_id = account.with_client(|client| {
         client.create_group_conversation(&[], GroupMetadata::new(name, desc))
     })??;
@@ -1143,8 +1142,9 @@ pub(crate) fn create_group_conversation(
     Ok(handle)
 }
 
-/// The roster of the conversation `convo_id`, one [`GroupMember`] per
-/// installation: its committed members, then the invites whose commit has not
+/// The roster of the conversation `convo_id`, one [`GroupMember`] per account,
+/// whichever of its installations are in: its committed members, then the invites
+/// whose commit has not
 /// landed; a direct conversation reports both participants. This is a plain
 /// list with no error channel, mirroring `get_messages`: an unknown
 /// conversation, or a client error, yields an empty array (the client error is
@@ -1167,13 +1167,13 @@ pub(crate) fn list_group_members(convo: &ConvoHandle) -> Vec<GroupMember> {
         Ok::<_, ClientError>((members, invited, roles))
     });
     match roster {
-        Ok(Ok((committed, mut invited, roles))) => {
-            // libchat lists both sides of a DirectV2 conversation as invited too.
-            invited.retain(|i| committed.iter().all(|m| m.signer_key != i.signer_key));
+        Ok(Ok((committed, invited, roles))) => {
+            let mut listed = HashSet::new();
             committed
                 .into_iter()
                 .map(|member| (member, false))
                 .chain(invited.into_iter().map(|member| (member, true)))
+                .filter(|(member, _)| listed.insert(member.account.to_string()))
                 .map(|(member, pending)| GroupMember {
                     address: member.account.to_string(),
                     pending,
@@ -1757,6 +1757,10 @@ pub(crate) fn record_conversation_started(
         ConversationKind::Direct => None,
     };
     let protocol = protocol(account, convo_id);
+    let peer = match kind {
+        ConversationKind::Direct => roster_peer(account, convo_id),
+        ConversationKind::Group => None,
+    };
     account.with_display_mut(|d| {
         // libchat retains crypto state across local deletes, so we still observe
         // events for deleted convos.
@@ -1779,6 +1783,7 @@ pub(crate) fn record_conversation_started(
         }
         let mut session = ChatSession {
             protocol,
+            peer,
             ..ChatSession::new(convo_id, kind)
         };
         if let Some(details) = details {
@@ -1802,11 +1807,27 @@ pub(crate) fn record_conversation_started(
     });
 }
 
+/// The other side of a direct conversation, by who is in it. `None` when that is
+/// nobody yet, or several.
+fn roster_peer(account: &ChatAccount, convo_id: &str) -> Option<String> {
+    let members = account.with_client(|client| client.members(convo_id));
+    let members = members
+        .inspect_err(|e| tracing::warn!("reading who is in {convo_id}: {e}"))
+        .ok()?
+        .inspect_err(|e| tracing::warn!("reading who is in {convo_id}: {e}"))
+        .ok()?;
+    let own = account.address.to_string();
+    let others = members.iter().map(|m| m.account.to_string());
+    let mut others: BTreeSet<String> = others.filter(|address| *address != own).collect();
+    others.pop_first().filter(|_| others.is_empty())
+}
+
 /// Record an inbound message (the client's `MessageReceived` event) and surface
 /// it. `sender` is the sender's account address, `installation` the key of
 /// the installation it sent from, `message_id` libchat's id for the message,
 /// `sent_ms` when it was sent, or arrived where that isn't known. A body that
-/// isn't text is recorded apart. No-op for a locally-deleted conversation; an
+/// isn't text is recorded apart. One that the account wrote on another computer is
+/// recorded as its own. No-op for a locally-deleted conversation; an
 /// unknown conversation is created defensively (the preceding
 /// `ConversationStarted` normally creates it first). Called from the event
 /// consumer thread; takes only the display lock.
@@ -1819,6 +1840,7 @@ pub(crate) fn record_message_received(
     message_id: &str,
     sent_ms: u64,
 ) {
+    let own = account.address.to_string();
     account.with_display_mut(|d| {
         if d.state.deleted.contains(convo_id) {
             return;
@@ -1837,16 +1859,22 @@ pub(crate) fn record_message_received(
             // Defensive fallback: ConversationStarted normally creates the session
             // with the real kind and metadata before any message lands here.
             .or_insert_with(|| ChatSession::new(convo_id, ConversationKind::default()));
-        let peer_learned = session.kind == ConversationKind::Direct && session.peer.is_none();
+        let is_own = sender == own;
+        let peer_learned =
+            session.kind == ConversationKind::Direct && session.peer.is_none() && !is_own;
         if peer_learned {
             session.peer = Some(sender.to_owned());
             chat_changed = true;
         }
+        let direction = match is_own {
+            true => Direction::Sent,
+            false => Direction::Received,
+        };
         let message = message_store::Message {
-            sender_account: Some(sender.to_owned()),
+            sender_account: (!is_own).then(|| sender.to_owned()),
             sender_installation: Some(installation.to_owned()),
             message_id: non_empty(message_id),
-            ..chat_message(convo_id, Direction::Received, ts, content)
+            ..chat_message(convo_id, direction, ts, content)
         };
         let handle = account.handle(convo_id);
         // Event consumer has no caller to return to; log a failed write.

@@ -26,6 +26,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use account_log::{AccountAddr, Ed25519SigningKey};
 use message_store::{Direction, Message, MessageStore, StoredMessage};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -45,6 +46,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/006_listened.sql"),
     include_str!("migrations/007_delivery_status.sql"),
     include_str!("migrations/008_reactions.sql"),
+    include_str!("migrations/009_installation.sql"),
 ];
 
 /// Why `chat.db` did not open.
@@ -390,6 +392,71 @@ pub(crate) fn account_seed(conn: &Connection) -> rusqlite::Result<Option<[u8; 32
 pub(crate) fn save_account_seed(conn: &Connection, seed: &[u8; 32]) -> rusqlite::Result<()> {
     conn.execute("INSERT INTO account (id, seed) VALUES (0, ?1)", [seed])?;
     Ok(())
+}
+
+/// The address of the account whose key `conn` keeps, `None` before it keeps one.
+pub(crate) fn account_address(conn: &Connection) -> rusqlite::Result<Option<AccountAddr>> {
+    let seed = account_seed(conn)?;
+    Ok(seed.map(|seed| AccountAddr::from(&Ed25519SigningKey::from_seed(&seed).verifying_key())))
+}
+
+/// What `chat.db` says of the installation its account last ran as here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LastInstallation {
+    /// A profile from before this was kept.
+    Unrecorded,
+    /// None yet, in a profile made from a backup.
+    None,
+    Known([u8; 32]),
+}
+
+pub(crate) fn last_installation(conn: &Connection) -> rusqlite::Result<LastInstallation> {
+    let kept = conn.query_row("SELECT installation FROM account", [], |row| {
+        row.get::<_, Option<Vec<u8>>>(0)
+    })?;
+    Ok(match kept {
+        None => LastInstallation::Unrecorded,
+        Some(key) => match key.try_into() {
+            Ok(key) => LastInstallation::Known(key),
+            Err(_) => LastInstallation::None,
+        },
+    })
+}
+
+pub(crate) fn save_installation(conn: &Connection, key: &[u8; 32]) -> rusqlite::Result<()> {
+    conn.execute("UPDATE account SET installation = ?1", [key])?;
+    Ok(())
+}
+
+/// Whether a `chat.db` at schema `version` is from a newer module than this.
+pub(crate) fn is_from_newer(version: u32) -> bool {
+    version as usize > MIGRATIONS.len()
+}
+
+/// Copies the whole `chat.db` that `conn` has open to the empty file `to`, keyed with
+/// `key`, for another installation of the account to run from.
+pub(crate) fn copy_for_new_installation(
+    conn: &Connection,
+    to: &Path,
+    key: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "ATTACH DATABASE ?1 AS copy KEY ?2",
+        params![to.to_string_lossy(), key],
+    )?;
+    let copied = || {
+        // One transaction, so the copy is of one moment.
+        let tx = conn.unchecked_transaction()?;
+        tx.query_row("SELECT sqlcipher_export('copy')", [], |_| Ok(()))?;
+        tx.pragma_update(Some("copy"), "user_version", MIGRATIONS.len() as u32)?;
+        tx.execute("UPDATE copy.account SET installation = x''", [])?;
+        // The new installation has addresses of its own, and heard nothing on them.
+        tx.execute("DELETE FROM copy.listened", [])?;
+        tx.commit()
+    };
+    let copied = copied();
+    let detached = conn.execute_batch("DETACH DATABASE copy");
+    copied.and(detached)
 }
 
 /// The name the account's log gave it when it was last read, empty for none.

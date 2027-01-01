@@ -45,9 +45,9 @@ module phi_chat_module {
     ; when this installation has not recorded it.
     ? protocol: tstr
     ; A direct conversation's other side: its account's address, as
-    ; create_conversation was given it or as its first message reported it.
-    ; Absent for a group, and for an invite whose first message has not arrived;
-    ; conversation_updated reports when it is learned.
+    ; create_conversation was given it or as its roster has it.
+    ; Absent for a group, and for an invite whose roster could not be read until its
+    ; first message came; conversation_updated reports when it is learned.
     ? peer: tstr
     ; A group's shared name, set at creation or with set_group_metadata, and the
     ; same for every member. Absent for direct conversations and unnamed groups;
@@ -88,7 +88,8 @@ module phi_chat_module {
     from_self: bool
   }
   type Message {
-    ; True for a message this installation sent, false for one it received.
+    ; True for a message the account here sent, from this computer or another one of
+    ; its own, false for one it received.
     from_self: bool
     ; The message text, decrypted.
     content: tstr
@@ -98,7 +99,7 @@ module phi_chat_module {
     ; node gave it, so the list, which is in the order of recording, need not be
     ; in the order of time.
     timestamp_ms: int
-    ; Sender's account address; unset on messages this installation sent.
+    ; Sender's account address; unset on messages the account here sent.
     ? sender: tstr
     ; The chat core's id for the message, the same for everyone in the
     ; conversation. message_sent and message_delivered carry it too. Unset on
@@ -108,7 +109,9 @@ module phi_chat_module {
     ; sent; false until then, and on received messages. In a group it turns
     ; true with the first member who received it, not the last, and it says
     ; nothing of whether anyone read it. A DirectV1 conversation learns it only
-    ; from the peer's next message (see create_conversation).
+    ; from the peer's next message (see create_conversation). Another computer of
+    ; the account doesn't count, and only the computer that sent a message learns
+    ; this of it: on the others it stays false.
     delivered: bool
     ; What is known of a message this installation sent: "sending" until the
     ; network took it, "sent" once it did, "delivered" once delivered is true,
@@ -148,7 +151,7 @@ module phi_chat_module {
     ; Grows with every typed message an account records, whatever its
     ; conversation, and never names another one of that account's.
     seq: int
-    ; True for a message this installation sent, false for one it received.
+    ; As in Message.
     from_self: bool
     ; The fields of TypedContent, as the sender wrote them. Nothing has checked
     ; that the payload is what content_type says.
@@ -230,10 +233,23 @@ module phi_chat_module {
     primary: bool
     ; True for an account made to be thrown away (see create_account).
     temporary: bool
+    ; True when the account was told on another computer to do without this one
+    ; (see remove_device). What is here can be read, and nothing can be sent
+    ; until rejoin_account.
+    device_removed: bool
     ; Why the account is not running, absent when it is. Its conversations are
     ; not listed and no call can act for it until it starts: call init again to
     ; try, or remove_account to give it up.
     ? error: tstr
+  }
+
+  ; A computer that runs an account.
+  type Device {
+    ; The key of the account's installation there, in hex. Public, as the account's
+    ; log names it, and the same on every computer.
+    id: tstr
+    ; True for the one this module runs on.
+    own: bool
   }
 
   ; --- lifecycle ---
@@ -341,7 +357,8 @@ module phi_chat_module {
   ;
   ; The chat core's keys are kept in the instance directory as the account's is,
   ; obfuscated and not encrypted. Two processes must not run from copies of one
-  ; instance directory: each would undo what the other's conversations rely on.
+  ; instance directory: each would undo what the other's conversations rely on. To
+  ; run an account in two places, use save_backup and restore_backup.
   ;
   ; Conversations from before the module kept them read back with their messages
   ; and history_only set. Such a one can be labelled and deleted, but it cannot be
@@ -427,13 +444,64 @@ module phi_chat_module {
   ; which accounts are kept there.
   method create_account(display_name: tstr, temporary: bool) -> result
   ; End the account at address and erase its conversations and its key from this
-  ; installation, for good. No other member is told, and the account keeps its
-  ; seat in groups. Its conversations go from list_conversations without a
-  ; conversation_deleted each. Raises accounts_changed. Fails for the primary
-  ; account and an unknown address. When the account's files cannot be erased the
-  ; call fails and says so: the account has ended, and the next init finishes
-  ; erasing it, or starts it again if its files are still whole.
+  ; installation, for good. Without a backup nobody can run as it again, unless it
+  ; runs on another computer: then this one is taken off the account as
+  ; remove_device does, if the contact registry can be reached. Otherwise no other
+  ; member is told, and the account keeps its seat in groups. Its conversations go
+  ; from list_conversations without a conversation_deleted each. Raises
+  ; accounts_changed. Fails for the primary account and an unknown address. When the
+  ; account's files cannot be erased the call fails and says so: the account has
+  ; ended, and the next init finishes erasing it, or starts it again if its files are
+  ; still whole.
   method remove_account(address: tstr) -> result
+
+  ; --- several computers, and a backup ---
+  ; The computers that run the account here at account, an address list_accounts
+  ; reports, the one that joined first first. It is what the account's log said when
+  ; it was last read, at most a minute ago while the delivery node is online:
+  ; devices_changed reports a change. Empty for an account that is not running here.
+  method list_devices(account: tstr) -> [Device]
+  ; Take the computer device, an id list_devices reports, off the account, as when it
+  ; was lost or is no longer used. The other members' installations stop reading what
+  ; it sends within ten minutes and take it out of the conversations, and until they
+  ; have, sending to one of them can fail (see send_message). That computer keeps what
+  ; it has. It also keeps the account's key: this stops a computer that is switched
+  ; off or was given away, and not somebody who can read its files and means harm,
+  ; who can run as the account until everybody moves on to a new one. Raises
+  ; devices_changed. Fails for the computer this runs on, for an id the account
+  ; doesn't have, and when the contact registry is unreachable.
+  method remove_device(account: tstr, device: tstr) -> result
+  ; Have an account that another computer took this one off run here again, as a new
+  ; installation. Its conversations read history_only until they let it in, as after
+  ; restore_backup. Raises accounts_changed. Fails when AccountInfo.device_removed is
+  ; false, and, changing nothing, when the contact registry is unreachable.
+  method rejoin_account(account: tstr) -> result
+  ; Write the account here at account to the new file path: its key, its
+  ; conversations, messages and labels. The file is encrypted under passphrase, 12
+  ; characters or more, and whoever has both is the account. Nothing can open it
+  ; without the passphrase. It holds no keys of the conversations themselves. Fails
+  ; for a temporary account, a path that is relative, exists or can't be written, and
+  ; a shorter passphrase.
+  method save_backup(account: tstr, path: tstr, passphrase: tstr) -> result
+  ; Run the account in the file path, which save_backup wrote, here too. Returns its
+  ; address. This is how an account gets to another computer, and how it comes back
+  ; after one was lost; computers it still runs on go on as they were.
+  ;
+  ; It replaces the primary account as long as that never had a conversation, and runs
+  ; beside the accounts here otherwise. Its conversations read history_only, with the
+  ; messages they had when the backup was made, until this installation is let in.
+  ; Nobody has to do anything for that. Another computer of the account invites it
+  ; within about a minute, and about two minutes later it is in. Without one, other
+  ; members do, which takes them about ten minutes, or longer while they are away.
+  ; What was written between the backup and then is not recovered. A DirectV1
+  ; conversation never lets a new installation in, nor does a group while somebody in
+  ; it runs an app that doesn't know of this and no admin is online: open the former
+  ; anew with create_conversation.
+  ;
+  ; Raises accounts_changed. Fails, changing nothing, for a wrong passphrase, a file
+  ; that is no backup or that a newer version of this module wrote, an account that is
+  ; here already, and when the contact registry is unreachable.
+  method restore_backup(path: tstr, passphrase: tstr) -> result
 
   ; --- conversations & messages ---
   ; Open a 1:1 conversation between the primary account and the peer at
@@ -549,7 +617,7 @@ module phi_chat_module {
   ; survive a restart, which reads back a conversation's newest 500. An unknown
   ; conversation reports an empty list rather than failing.
   method get_messages(convo_id: tstr) -> [Message]
-  ; The roster of a conversation, one GroupMember per element: committed members
+  ; The roster of a conversation, one GroupMember per account: committed members
   ; first, then invites this instance has not applied yet. A direct conversation
   ; reports both participants and never a pending one; an unknown conversation
   ; reports an empty roster. A group the account is out of reports the roster this
@@ -653,7 +721,8 @@ module phi_chat_module {
 
   ; --- events ---
   ; An inbound message was decrypted and recorded.
-  ; sender: the sender's account address, which its account's log vouches for.
+  ; sender: the sender's account address, which its account's log vouches for. It is
+  ; the account's own for what it wrote on another computer.
   event message_received(convo_id: tstr, content: tstr, timestamp_ms: int, sender: tstr)
   ; An inbound typed message was decrypted and recorded as seq, which
   ; get_typed_messages reads with an after_seq below it.
@@ -732,8 +801,12 @@ module phi_chat_module {
   ; than the one get_display_name reported, or set_display_name published a
   ; new one for an account here. display_name is the new one.
   event display_name_changed(address: tstr, display_name: tstr)
-  ; An account was created or removed here, or init started the accounts made
-  ; earlier. Call list_accounts for what there is, and list_conversations, which
-  ; holds the conversations of the accounts that run.
+  ; The account here at address runs on another set of computers, which
+  ; list_devices has.
+  event devices_changed(address: tstr)
+  ; An account was created, restored or removed here, or init started the accounts
+  ; made earlier, or another computer took this one off an account
+  ; (AccountInfo.device_removed). Call list_accounts for what there is, and
+  ; list_conversations, which holds the conversations of the accounts that run.
   event accounts_changed()
 }
