@@ -1,5 +1,5 @@
-//! Several accounts in one module, with real clients: over a node that carries
-//! messages between them in process, and a contact registry on a local port.
+//! Several accounts in one module, with real clients: over a node with no peers,
+//! and a contact registry on a local port.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{c_char, c_void, CStr};
@@ -148,23 +148,23 @@ impl Registry {
 
 // ── A node ───────────────────────────────────────────────────────────────────
 
-/// Carries what is sent on a topic back to the module while it is subscribed.
+/// Accepts what it is sent. Like delivery_module's, it reports nothing of it
+/// back, and no other node is there to hear it.
 #[derive(Debug)]
-struct LoopbackNode {
+struct LoneNode {
     subscribed: Arc<Mutex<BTreeSet<String>>>,
     calls: Sender<(Call, Answer)>,
 }
 
 #[derive(Debug)]
 enum Call {
-    Send(String, Vec<u8>),
+    Send,
     Other,
 }
 
-impl Node for LoopbackNode {
-    fn send(&self, topic: &str, payload: &[u8], answer: Answer) {
-        let call = Call::Send(topic.to_owned(), payload.to_vec());
-        let _ = self.calls.send((call, answer));
+impl Node for LoneNode {
+    fn send(&self, _: &str, _: &[u8], answer: Answer) {
+        let _ = self.calls.send((Call::Send, answer));
     }
 
     fn subscribe(&self, topic: &str, answer: Answer) {
@@ -183,13 +183,7 @@ fn succeeded(value: Value) -> Result<Value, logos_rust_sdk::LogosError> {
 }
 
 /// The bridge's part and delivery_module's, until `stop`.
-fn carry(
-    calls: Receiver<(Call, Answer)>,
-    subscribed: Arc<Mutex<BTreeSet<String>>>,
-    routes: Routes,
-    ends: BridgeEnds,
-    stop: Arc<AtomicBool>,
-) {
+fn carry(calls: Receiver<(Call, Answer)>, ends: BridgeEnds, stop: Arc<AtomicBool>) {
     let mut sent = 0u32;
     while !stop.load(Ordering::SeqCst) {
         while let Ok((subscriber, topic)) = ends.subscribe_rx.try_recv() {
@@ -200,19 +194,9 @@ fn carry(
         }
         match calls.recv_timeout(Duration::from_millis(5)) {
             Ok((Call::Other, answer)) => answer(succeeded(Value::Bool(true))),
-            Ok((Call::Send(topic, payload), answer)) => {
+            Ok((Call::Send, answer)) => {
                 sent += 1;
-                let message_hash = format!("0x{sent:08x}");
-                answer(succeeded(Value::String(message_hash.clone())));
-                if subscribed.lock().unwrap().contains(&topic) {
-                    routes.deliver(&MessageReceivedEvent {
-                        message_hash,
-                        content_topic: topic,
-                        payload,
-                        source: "live".into(),
-                        timestamp: 0,
-                    });
-                }
+                answer(succeeded(Value::String(format!("0x{sent:08x}"))));
             }
             Err(_) => {}
         }
@@ -234,16 +218,15 @@ impl Running {
     fn start(dir: &Path, registry_url: &str) -> Self {
         let (calls_tx, calls_rx) = crossbeam_channel::unbounded();
         let subscribed = Arc::new(Mutex::new(BTreeSet::new()));
-        let node = Arc::new(LoopbackNode {
+        let node = Arc::new(LoneNode {
             subscribed: subscribed.clone(),
             calls: calls_tx,
         });
         let (wiring, ends) = Wiring::new(dir.to_owned(), registry_url.to_owned(), node);
         let stop = Arc::new(AtomicBool::new(false));
         let carrier = thread::spawn({
-            let (subscribed, routes, stop) =
-                (subscribed.clone(), wiring.routes.clone(), stop.clone());
-            move || carry(calls_rx, subscribed, routes, ends, stop)
+            let stop = stop.clone();
+            move || carry(calls_rx, ends, stop)
         });
 
         let home = Home::Primary(dir.to_owned());

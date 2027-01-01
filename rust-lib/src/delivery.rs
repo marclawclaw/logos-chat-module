@@ -361,6 +361,14 @@ impl DeliveryService for SdkPublisher {
                 .to_vec(),
         );
         let accepted_tx = self.accepted_tx.clone();
+        let (routes, inbox) = (self.subscriber.routes.clone(), self.inbox.clone());
+        let mut message = MessageReceivedEvent {
+            message_hash: String::new(),
+            content_topic: topic.clone(),
+            payload: envelope.data.clone(),
+            source: "local".to_owned(),
+            timestamp: 0,
+        };
         let sent = Sent {
             receipt: receipt.clone(),
             reports_tx: self.reports_tx.clone(),
@@ -373,6 +381,8 @@ impl DeliveryService for SdkPublisher {
                 let _scope = sent.scope.enter();
                 match delivery_outcome(res) {
                     Ok(Value::String(message_hash)) => {
+                        message.message_hash.clone_from(&message_hash);
+                        routes.deliver_from(&inbox, &message);
                         if accepted_tx.send((message_hash, sent.clone())).is_ok() {
                             return;
                         }

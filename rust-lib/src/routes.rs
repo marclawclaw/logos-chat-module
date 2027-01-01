@@ -5,6 +5,10 @@
 //! topics its client subscribed to, as it would running alone: no account sees
 //! another's traffic, or logs its failure to read it. A topic two accounts share
 //! is subscribed once, and stays subscribed while either needs it.
+//!
+//! delivery_module does not report what its own node sent, so what one account
+//! sends is handed to the others on the topic here. Without that, two accounts in
+//! one group would miss each other's messages.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -125,6 +129,18 @@ impl Routes {
         if let Some(entry) = self.lock().get(&msg.content_topic) {
             for inbox in &entry.inboxes {
                 inbox.take(msg);
+            }
+        }
+    }
+
+    /// Hand `msg`, which the account at `sender` sent, to the others on its topic.
+    /// One that also gets it from delivery_module takes it once.
+    pub(crate) fn deliver_from(&self, sender: &Arc<Inbox>, msg: &MessageReceivedEvent) {
+        if let Some(entry) = self.lock().get(&msg.content_topic) {
+            for inbox in &entry.inboxes {
+                if !Arc::ptr_eq(inbox, sender) {
+                    inbox.take(msg);
+                }
             }
         }
     }
@@ -278,6 +294,21 @@ mod tests {
         routes.deliver(&message("0x0a", "group"));
 
         assert_eq!(saro_rx.try_iter().count(), 1);
+        assert_eq!(raya_rx.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn what_one_account_sends_reaches_the_others_once() {
+        let routes = Routes::default();
+        let ((saro, saro_rx), (raya, raya_rx)) = (inbox(), inbox());
+        join(&routes, "group", &saro);
+        join(&routes, "group", &raya);
+
+        routes.deliver_from(&saro, &message("0x0a", "group"));
+        assert!(saro_rx.try_recv().is_err());
+        // Should delivery_module report it after all.
+        routes.deliver(&message("0x0a", "group"));
+
         assert_eq!(raya_rx.try_iter().count(), 1);
     }
 
