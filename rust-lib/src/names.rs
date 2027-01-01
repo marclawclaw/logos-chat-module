@@ -11,18 +11,23 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 use logos_account::{AccountAddr, AccountProvider, AccountResolver, ProfileRead};
 
-use crate::module::{with_display, with_display_mut};
+use crate::module::{with_node, with_node_mut};
+use crate::privacy::{self, Presence};
 
 /// How long a name is served before the next ask reads the log again: the TTL
 /// libchat's own client gives the endorsements it reads from the same logs.
 const FRESH_FOR: Duration = Duration::from_secs(30 * 60);
+
+/// An address whose log is to be read. Whoever asked, a failure to read it is
+/// not logged if a temporary account existed then.
+type Read = (AccountAddr, Option<Presence>);
 
 /// The names read so far, and the worker's queue.
 #[derive(Default)]
 pub(crate) struct Names {
     held: HashMap<String, Held>,
     /// `None` before init, so nothing is queued.
-    reads: Option<Sender<AccountAddr>>,
+    reads: Option<Sender<Read>>,
 }
 
 #[derive(Default)]
@@ -35,7 +40,7 @@ struct Held {
 }
 
 impl Names {
-    pub(crate) fn new(reads: Sender<AccountAddr>) -> Self {
+    pub(crate) fn new(reads: Sender<Read>) -> Self {
         Self {
             held: HashMap::new(),
             reads: Some(reads),
@@ -58,7 +63,7 @@ impl Names {
         };
         let held = self.held.entry(address.to_owned()).or_default();
         let stale = held.read_at.is_none_or(|at| at.elapsed() >= FRESH_FOR);
-        if stale && !held.reading && reads.send(addr).is_ok() {
+        if stale && !held.reading && reads.send((addr, privacy::witness())).is_ok() {
             held.reading = true;
         }
         held.name.clone()
@@ -85,8 +90,9 @@ impl Names {
 }
 
 /// Starts the worker reading the logs [`Names`] queues from `provider`. It
-/// stops once the queue's sender is dropped.
-pub(crate) fn spawn<P>(provider: P) -> (Sender<AccountAddr>, JoinHandle<()>)
+/// stops once the queue's sender is dropped. Any account may have asked, so its
+/// thread belongs to none, which `privacy` keeps quiet beside a temporary one.
+pub(crate) fn spawn<P>(provider: P) -> (Sender<Read>, JoinHandle<()>)
 where
     P: AccountProvider + Send + 'static,
 {
@@ -98,10 +104,10 @@ where
     (reads_tx, handle)
 }
 
-fn run<P: AccountProvider>(mut resolver: AccountResolver<P>, reads: Receiver<AccountAddr>) {
-    for addr in reads {
+fn run<P: AccountProvider>(mut resolver: AccountResolver<P>, reads: Receiver<Read>) {
+    for (addr, _presence) in reads {
         // Shutdown resets the names, and what is still queued goes unread.
-        if !with_display(|d| d.names.is_live()) {
+        if !with_node(|d| d.names.is_live()) {
             break;
         }
         let address = addr.to_string();
@@ -112,7 +118,7 @@ fn run<P: AccountProvider>(mut resolver: AccountResolver<P>, reads: Receiver<Acc
                 None
             }
         };
-        if with_display_mut(|d| d.names.record(&address, read)) {
+        if with_node_mut(|d| d.names.record(&address, read)) {
             crate::emit_display_name_changed(&address, read.unwrap_or_default());
         }
     }
@@ -131,7 +137,7 @@ mod tests {
         hex::encode(PendingInstallation::generate().endorsement_request())
     }
 
-    fn names() -> (Names, Receiver<AccountAddr>) {
+    fn names() -> (Names, Receiver<Read>) {
         let (tx, rx) = crossbeam_channel::unbounded();
         (Names::new(tx), rx)
     }
@@ -154,7 +160,7 @@ mod tests {
         names.get(&saro);
         names.get(&saro);
 
-        let read: Vec<_> = reads.try_iter().map(|addr| addr.to_string()).collect();
+        let read: Vec<_> = reads.try_iter().map(|(addr, _)| addr.to_string()).collect();
         assert_eq!(read, [saro]);
     }
 
@@ -201,7 +207,7 @@ mod tests {
         provider.publish(&account.addr(), &log).unwrap();
         let saro = account.addr().to_string();
         let (reads, worker) = spawn(provider);
-        with_display_mut(|d| d.names = Names::new(reads));
+        with_node_mut(|d| d.names = Names::new(reads));
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut name = crate::actions::display_name(&saro);
@@ -209,7 +215,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
             name = crate::actions::display_name(&saro);
         }
-        with_display_mut(|d| d.names = Names::default());
+        with_node_mut(|d| d.names = Names::default());
         worker.join().unwrap();
 
         assert_eq!(name, "Saro");

@@ -33,7 +33,7 @@ what_you_learn:
   - "Drive the full round-trip over the CLI (share an address, open a conversation, reply) and observe receipt by polling `list_conversations` / `get_messages` instead of events"
   - "How the `result`-bearing methods wrap their payload as `{success, value, error}` while the collection/status getters return their value directly"
   - "Name an account with `set_display_name`, and read a peer's name with `get_display_name`"
-  - "What a restart keeps: the account, with its address and name, and the conversation and its messages, but not the installation that could send into it"
+  - "What a restart keeps: the account, with its address and name, and the conversation with its messages, which goes on"
 
 prerequisites:
   - |
@@ -236,7 +236,7 @@ sections:
   - title: "The round-trip"
     step: true
     text: |
-      Alice shares her address, Bob opens a DirectV1 conversation with her, Alice
+      Alice shares her address, Bob opens a direct conversation with her, Alice
       joins via the invite, then Bob sends the first message and Alice replies — a
       bidirectional round-trip between two independent headless instances.
     steps:
@@ -317,8 +317,7 @@ sections:
         expect_contains:
           - "ALICE_HAS_CONVO"
         post_text: |
-          DirectV1 is group-based, so both sides share one conversation id (the
-          group id) — unlike PrivateV1's asymmetric ids. So Alice looks for Bob's
+          Both sides have the **same** conversation id, so Alice looks for Bob's
           id among her conversations, which may also hold ones kept from earlier
           runs. Once it appears, Alice has joined and subscribed to its delivery
           address, so she is ready to receive messages on it.
@@ -354,7 +353,6 @@ sections:
         expect_contains:
           - "ALICE_GOT_BOB_MSG"
         post_text: |
-          DirectV1 gives both sides the **same** conversation id (the MLS group id).
           Received messages are persisted and surface via `get_messages` with no
           event subscription; `list_conversations` / `get_messages` return their
           arrays directly under `result`.
@@ -425,10 +423,8 @@ sections:
     text: |
       `phi_chat_module` keeps its account, its conversations and their messages in
       its instance directory, which a daemon started again on the same
-      `--config-dir` assigns it again. The chat core's state does not survive:
-      each `init` is a new installation of the same account, so the conversation
-      reads back but can no longer be sent into, while a conversation Bob opens
-      with the same address reaches the new installation.
+      `--config-dir` assigns it again. The chat core's state is beside them, so the
+      conversation goes on where it stopped.
     steps:
       - title: "Stop Alice's daemon"
         text: "`daemon stop` returns once the daemon has exited."
@@ -458,8 +454,8 @@ sections:
         run: |
           cid=$(cat alice-convo.txt)
           ./logos/bin/logosctl --config-dir alice call phi_chat_module list_conversations \
-            | jq -e --arg id "$cid" '[.result[] | select(.convo_id == $id) | .history_only] == [true]' >/dev/null \
-            || { echo "alice lost the conversation, or it is not marked history_only" >&2; exit 1; }
+            | jq -e --arg id "$cid" '[.result[] | select(.convo_id == $id) | .history_only] == [false]' >/dev/null \
+            || { echo "alice lost the conversation, or has only its history" >&2; exit 1; }
           msgs=$(./logos/bin/logosctl --config-dir alice call phi_chat_module get_messages "$cid")
           echo "$msgs"
           echo "$msgs" | jq -e '[.result[] | [.content, .from_self]] == [["hello-from-bob", false], ["hi-bob-got-it", true]]' >/dev/null \
@@ -473,7 +469,6 @@ sections:
         post_text: |
           Nothing is polled here: `init` reads the conversation list and each
           conversation's newest messages back before it returns, with no network.
-          The conversation comes back with `history_only` set.
       - title: "Her address and name are the same"
         run: |
           addr=$(./logos/bin/logosctl --config-dir alice call phi_chat_module get_address | jq -j '.result')
@@ -489,23 +484,6 @@ sections:
         post_text: |
           `init` ran as the account the first start made, and read its name from
           the account's log, so both answer at once.
-      - title: "Sending into it fails"
-        run: |
-          cid=$(cat alice-convo.txt)
-          out=$(./logos/bin/logosctl --config-dir alice call phi_chat_module send_message "$cid" after-restart || true)
-          echo "$out"
-          case "$out" in
-            *'previous session'*) echo "ALICE_SEND_REFUSED";;
-            *) echo "send into a previous session's conversation did not fail as expected" >&2; exit 1;;
-          esac
-        code_block: |
-          logosctl --config-dir alice call phi_chat_module send_message "$ALICE_CONVO" after-restart
-        expect_contains:
-          - "ALICE_SEND_REFUSED"
-        post_text: |
-          The restarted Alice is a new installation that is not a member of the
-          conversation, so `send_message` fails and says why. The conversation
-          stays readable, and can still be labelled or deleted.
       - title: "Wait for her delivery node to start again"
         run: |
           started=""
@@ -518,71 +496,56 @@ sections:
             sleep 2
           done
           if [ -z "$started" ]; then echo "alice never started her delivery node again" >&2; tail -n 40 alice/logs/daemon.log >&2; exit 1; fi
-          # As before the first invite: her inbox subscription follows Online.
-          sleep 5
         code_block: |
           # poll status() until the node has started: delivery_state "online"
           # or "offline" (fail fast on "error")
           logosctl --config-dir alice call phi_chat_module status
-          # wait for her inbox subscription
-          sleep 5
         expect_contains:
           - "ALICE_STARTED_AGAIN"
         post_text: |
-          Bob's invite is one message to her new installation's inbox, which she
-          hears only once her node has subscribed to it.
-      - title: "Bob opens a new conversation with her"
+          A message sent before that would fail. What Bob sent while she was away
+          she fetches from the network's Store nodes by herself.
+      - title: "Alice goes on in the same conversation"
         run: |
-          out=$(./logos/bin/logosctl --config-dir bob call phi_chat_module create_conversation @alice-addr.txt)
-          echo "$out"
-          echo "$out" | jq -e '.result.success == true' >/dev/null || { echo "create_conversation failed: $out" >&2; exit 1; }
-          echo "$out" | jq -j '.result.value' > bob-convo-2.txt
-        code_block: |
-          logosctl --config-dir bob call phi_chat_module create_conversation @alice-addr.txt
-        expect_contains:
-          - '"status":"ok"'
-        post_text: |
-          The same address as before. Alice's `init` revoked her earlier
-          installation in her account's log and endorsed the new one, so Bob's
-          invite goes to the installation that is running.
-      - title: "The restarted Alice joins and hears from Bob"
-        run: |
-          cid=$(cat bob-convo-2.txt)
-          joined=
+          ./logos/bin/logosctl --config-dir alice call phi_chat_module send_message "$(cat alice-convo.txt)" back-again
           for i in $(seq 1 50); do
-            if ./logos/bin/logosctl --config-dir alice call phi_chat_module list_conversations 2>/dev/null \
-              | jq -e --arg id "$cid" '[.result[]? | select(.convo_id == $id) | .history_only] == [false]' >/dev/null; then
-              joined=1; break
-            fi
+            msgs=$(./logos/bin/logosctl --config-dir bob call phi_chat_module get_messages "$(cat bob-convo.txt)" 2>/dev/null || true)
+            case "$msgs" in *'"content":"back-again"'*) echo "BOB_GOT_MSG_AFTER_RESTART"; exit 0;; esac
             sleep 3
           done
-          if [ -z "$joined" ]; then
-            echo "the restarted alice never joined bob's new conversation" >&2
-            find alice -name 'chat_module_*.log' -exec cat {} + >&2
-            exit 1
-          fi
-          ./logos/bin/logosctl --config-dir bob call phi_chat_module send_message "$cid" hello-again
-          for i in $(seq 1 50); do
-            msgs=$(./logos/bin/logosctl --config-dir alice call phi_chat_module get_messages "$cid" 2>/dev/null || true)
-            case "$msgs" in *'"content":"hello-again"'*) echo "ALICE_GOT_NEW_CONVO"; exit 0;; esac
-            sleep 3
-          done
-          echo "the restarted alice never received bob's message" >&2
+          echo "bob never received alice's message" >&2
           for who in alice bob; do
             echo "--- $who: phi_chat_module's run log" >&2
             find "$who" -name 'chat_module_*.log' -exec cat {} + >&2
           done
           exit 1
         code_block: |
-          logosctl --config-dir alice call phi_chat_module list_conversations
-          logosctl --config-dir bob   call phi_chat_module send_message "$BOB_CONVO_2" hello-again
-          logosctl --config-dir alice call phi_chat_module get_messages "$BOB_CONVO_2"
+          logosctl --config-dir alice call phi_chat_module send_message "$ALICE_CONVO" back-again
+          logosctl --config-dir bob call phi_chat_module get_messages "$BOB_CONVO"
         expect_contains:
-          - "ALICE_GOT_NEW_CONVO"
+          - "BOB_GOT_MSG_AFTER_RESTART"
         post_text: |
-          Bob sends once Alice has joined, as in the first round-trip. The new
-          conversation is live on both sides, next to the old one kept as
-          history.
+          The same conversation id on both sides, and nothing for Bob to do: her
+          installation is the one he invited.
+      - title: "Bob answers"
+        run: |
+          ./logos/bin/logosctl --config-dir bob call phi_chat_module send_message "$(cat bob-convo.txt)" welcome-back
+          for i in $(seq 1 50); do
+            msgs=$(./logos/bin/logosctl --config-dir alice call phi_chat_module get_messages "$(cat alice-convo.txt)" 2>/dev/null || true)
+            case "$msgs" in *'"content":"welcome-back"'*) echo "ALICE_GOT_ANSWER_AFTER_RESTART"; exit 0;; esac
+            sleep 3
+          done
+          echo "alice never received bob's message" >&2
+          for who in alice bob; do
+            echo "--- $who: phi_chat_module's run log" >&2
+            find "$who" -name 'chat_module_*.log' -exec cat {} + >&2
+          done
+          exit 1
+        code_block: |
+          logosctl --config-dir bob call phi_chat_module send_message "$BOB_CONVO" welcome-back
+          logosctl --config-dir alice call phi_chat_module get_messages "$ALICE_CONVO"
+        expect_contains:
+          - "ALICE_GOT_ANSWER_AFTER_RESTART"
 
   - title: "Stop the daemons"
     step: true

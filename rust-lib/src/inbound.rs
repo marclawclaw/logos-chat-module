@@ -1,66 +1,71 @@
 //! Background workers bridging delivery_module and the libchat client.
 //!
-//! Two workers run alongside the client's own inbound worker:
+//! One bridge serves every account, and each account has an event consumer, which
+//! runs alongside the client's own inbound worker:
 //! * The bridge ([`run_bridge`]) drains delivery_module's events: `messageReceived`
-//!   payloads, and those a fetch found in Store, are pushed to the client's
-//!   inbound channel; `nodeStarted` and
+//!   payloads, and those a fetch found in Store, are routed to the accounts on
+//!   their topic (`routes`); `nodeStarted` and
 //!   `connectionStateChanged` drive local `delivery_state`; `messagePropagated` and
-//!   `messageError` for this module's sends are reported to the client; and the
-//!   subscription requests the core made before delivery_module's node started are
-//!   forwarded to it once the node has.
-//! * The event consumer ([`run_events`]) drains the client's `Event` stream and
-//!   records each observation in the display history, emitting the matching plugin
-//!   events. It lists a started conversation only once delivery_module has answered
-//!   every subscription sent before it.
+//!   `messageError` for this module's sends are reported to the client that sent;
+//!   and the subscription requests the cores made before delivery_module's node
+//!   started are forwarded to it once the node has.
+//! * The event consumer ([`Consumer`]) drains its client's `Event` stream and
+//!   records each observation in the account's display history, emitting the
+//!   matching plugin events. It lists a started conversation only once
+//!   delivery_module has answered every subscription sent before it. It also hands
+//!   the client what `catch_up` found, as it is the one that dates it.
 //!
 //! The delivery_module subscriptions are set up in `init` (before the node starts,
 //! so the events emitted during start aren't missed) and the resulting
 //! `EventSubscription`s are moved into the bridge.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender};
-use logos_generic_chat::{
-    ConversationClass, DeliveryReport, Event, InboundPayload, PublishReceipt,
-};
+use crossbeam_channel::Receiver;
+use logos_generic_chat::{ConversationClass, Event};
 use logos_rust_sdk::{EventData, EventSubscription};
 
+use crate::accounts::ChatAccount;
 use crate::actions::{
     record_conversation_rejoined, record_conversation_started, record_conversation_status_changed,
-    record_members_changed, record_message_delivered, record_message_received, record_node_started,
-    set_delivery_state,
+    record_members_changed, record_message_delivered, record_message_failed,
+    record_message_received, record_message_sent, record_node_started, set_delivery_state,
 };
-use crate::delivery::Subscribes;
+use crate::catch_up::{Feed, Live};
+use crate::delivery::{delivery_info, Sent, Subscriber, Subscribes};
 use crate::delivery_module::MessageReceivedEvent;
-use crate::module::{with_display, with_display_mut, DeliveryStateKind};
+use crate::group;
+use crate::module::{now_ms, with_node, with_node_mut, DeliveryStateKind};
 use crate::persistence::ConversationKind;
+use crate::privacy::Scope;
+use crate::reports::{Outcome, Reports};
+use crate::routes::{Inbox, Routes};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// What the bridge hears about sends: the message hash delivery_module returned
-/// for each of this module's sends, with the receipt `publish` returned for it,
-/// and delivery_module's `messagePropagated` and `messageError`, which every
-/// subscriber gets for every module's sends. `reports` is where the client
-/// learns the outcome.
+/// for each of this module's sends, with who to tell its outcome, and
+/// delivery_module's `messagePropagated` and `messageError`, which every
+/// subscriber gets for every module's sends.
 pub(crate) struct SendEvents {
-    pub(crate) accepted: Receiver<(String, PublishReceipt)>,
+    pub(crate) accepted: Receiver<(String, Sent)>,
     pub(crate) propagated: EventSubscription,
     pub(crate) failed: EventSubscription,
-    pub(crate) reports: Sender<DeliveryReport>,
 }
 
-/// What the bridge forwards to the client: delivery_module's `messageReceived`,
-/// and the messages a fetch found in Store. `inbound_tx` is the client's inbound
-/// channel.
+/// What the bridge forwards to the accounts on `routes`: delivery_module's
+/// `messageReceived`, and the messages a fetch found in Store.
 pub(crate) struct ReceiveEvents {
     pub(crate) messages: EventSubscription,
     pub(crate) fetched: Receiver<MessageReceivedEvent>,
-    pub(crate) inbound_tx: Sender<InboundPayload>,
+    pub(crate) routes: Routes,
+    /// Where the bridge says whether the node hears.
+    pub(crate) live: Live,
 }
 
 pub(crate) fn spawn_bridge(
@@ -68,30 +73,38 @@ pub(crate) fn spawn_bridge(
     receives: ReceiveEvents,
     node_started: EventSubscription,
     conn: Option<EventSubscription>,
-    subscribe_rx: Receiver<String>,
-    subscribes: Subscribes,
+    subscribe_rx: Receiver<(Subscriber, String)>,
     sends: SendEvents,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("rust-chat-bridge".into())
         .spawn(move || {
-            run_bridge(
-                stop,
-                receives,
-                node_started,
-                conn,
-                subscribe_rx,
-                subscribes,
-                sends,
-            )
+            let _scope = Scope::Kept.enter();
+            run_bridge(stop, receives, node_started, conn, subscribe_rx, sends)
         })
         .expect("failed to spawn bridge thread")
 }
 
-pub(crate) fn spawn_events(events: Receiver<Event>, subscribes: Subscribes) -> JoinHandle<()> {
+/// What an account's event consumer runs on.
+pub(crate) struct Consumer {
+    pub(crate) account: Arc<ChatAccount>,
+    pub(crate) events: Receiver<Event>,
+    pub(crate) inbox: Arc<Inbox>,
+    pub(crate) subscribes: Subscribes,
+    pub(crate) reports: Reports,
+    /// Set when a conversation starts, for the catch-up.
+    pub(crate) has_new_address: Arc<AtomicBool>,
+}
+
+/// Starts the account's event consumer. `feeds` is what to hand to the client and
+/// date, from its catch-up and its routes.
+pub(crate) fn spawn_events(consumer: Consumer, feeds: Receiver<Feed>) -> JoinHandle<()> {
     thread::Builder::new()
         .name("rust-chat-events".into())
-        .spawn(move || run_events(events, subscribes))
+        .spawn(move || {
+            let _scope = consumer.account.scope().enter();
+            consumer.run(feeds)
+        })
         .expect("failed to spawn events thread")
 }
 
@@ -100,42 +113,39 @@ fn run_bridge(
     receives: ReceiveEvents,
     node_started: EventSubscription,
     mut conn: Option<EventSubscription>,
-    subscribe_rx: Receiver<String>,
-    subscribes: Subscribes,
+    subscribe_rx: Receiver<(Subscriber, String)>,
     sends: SendEvents,
 ) {
     let ReceiveEvents {
         messages,
         fetched,
-        inbound_tx,
+        routes,
+        live,
     } = receives;
     let mut node_started = Some(node_started);
-    let mut seen = SeenMessages::default();
     let mut propagated = Some(sends.propagated);
     let mut failed = Some(sends.failed);
     let mut outcomes = SendOutcomes::default();
-    // The receiver is the client's worker; if it has gone away the client is being
-    // dropped and the bridge is about to stop, so a failed send is benign.
-    let report = |report: Option<DeliveryReport>| {
-        if let Some(report) = report {
-            let _ = sends.reports.send(report);
+    let report = |settled: Option<(Sent, Outcome)>| {
+        if let Some((sent, outcome)) = settled {
+            sent.settle(outcome);
         }
     };
     while !stop.load(Ordering::Relaxed) {
         match messages.receiver().recv_timeout(POLL_INTERVAL) {
-            Ok(evt) => forward_message(&evt, &inbound_tx, &mut seen),
+            Ok(evt) => forward_message(&evt, &routes),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
         while let Ok(msg) = fetched.try_recv() {
-            forward_unseen(msg, &inbound_tx, &mut seen);
+            routes.deliver(&msg);
         }
 
         drain(&mut node_started, |evt| {
             if let Some(started) =
                 crate::delivery_module::DeliveryModuleClient::decode_node_started(evt)
             {
-                with_display_mut(|d| record_node_started(d, started.success, &started.message));
+                with_node_mut(|n| record_node_started(n, started.success, &started.message));
             }
         });
         drain(&mut conn, |evt| {
@@ -146,8 +156,8 @@ fn run_bridge(
             }
         });
 
-        while let Ok((message_hash, receipt)) = sends.accepted.try_recv() {
-            report(outcomes.accepted(message_hash, receipt));
+        while let Ok((message_hash, sent)) = sends.accepted.try_recv() {
+            report(outcomes.accepted(message_hash, sent));
         }
         drain(&mut propagated, |evt| {
             let Some(propagated) =
@@ -171,7 +181,12 @@ fn run_bridge(
             ));
         });
 
-        forward_subscriptions(&subscribe_rx, &subscribes);
+        forward_subscriptions(&subscribe_rx);
+        // After the subscriptions, which a catch-up waits for.
+        live.set(
+            with_node(|n| n.delivery_state.started),
+            with_node(|n| n.delivery_state.state == DeliveryStateKind::Online),
+        );
     }
 }
 
@@ -193,11 +208,10 @@ fn drain(sub: &mut Option<EventSubscription>, mut handle: impl FnMut(&EventData)
     }
 }
 
-/// Decode a `messageReceived` event and push its payload to the client's inbound
-/// channel. Only chat topics pass: delivery_module's node serves every module that
+/// Decode a `messageReceived` event and hand its payload to the accounts on its
+/// topic. Only chat topics pass: delivery_module's node serves every module that
 /// loads it, and its `messageReceived` carries each topic any of them subscribed.
-/// `Core::handle_payload` (inside the client) discriminates the rest.
-fn forward_message(evt: &EventData, inbound_tx: &Sender<InboundPayload>, seen: &mut SeenMessages) {
+fn forward_message(evt: &EventData, routes: &Routes) {
     let Some(msg) = crate::delivery_module::DeliveryModuleClient::decode_message_received(evt)
     else {
         tracing::warn!("inbound: messageReceived payload missing or malformed");
@@ -206,55 +220,7 @@ fn forward_message(evt: &EventData, inbound_tx: &Sender<InboundPayload>, seen: &
     if !msg.content_topic.starts_with(crate::delivery::TOPIC_PREFIX) {
         return;
     }
-    forward_unseen(msg, inbound_tx, seen);
-}
-
-/// Push a message's payload to the client's inbound channel, once per hash.
-fn forward_unseen(
-    msg: MessageReceivedEvent,
-    inbound_tx: &Sender<InboundPayload>,
-    seen: &mut SeenMessages,
-) {
-    if !seen.first_sighting(&msg.message_hash) {
-        tracing::debug!(
-            "inbound: dropped a repeat of {} ({})",
-            msg.message_hash,
-            msg.source
-        );
-        return;
-    }
-    // The receiver is the client's worker; if it has gone away the client is being
-    // dropped and the bridge is about to stop, so a failed send is benign.
-    let _ = inbound_tx.send(InboundPayload {
-        data: msg.payload,
-        delivery_info: crate::delivery::delivery_info(&msg.message_hash),
-    });
-}
-
-const SEEN_CAPACITY: usize = 10_000;
-
-/// Recently forwarded message hashes. delivery_module re-delivers a message
-/// after its own few-minute dedupe window, e.g. on Store catch-up.
-#[derive(Default)]
-struct SeenMessages {
-    hashes: HashSet<String>,
-    order: VecDeque<String>,
-}
-
-impl SeenMessages {
-    fn first_sighting(&mut self, hash: &str) -> bool {
-        if self.hashes.contains(hash) {
-            return false;
-        }
-        if self.order.len() == SEEN_CAPACITY {
-            if let Some(oldest) = self.order.pop_front() {
-                self.hashes.remove(&oldest);
-            }
-        }
-        self.hashes.insert(hash.to_owned());
-        self.order.push_back(hash.to_owned());
-        true
-    }
+    routes.deliver(&msg);
 }
 
 /// An early outcome waits for one send's reply, so the queue needs room for what
@@ -274,74 +240,69 @@ enum SendOutcome {
 }
 
 impl SendOutcome {
-    /// What the client learns of this module's send of `message_hash` under
-    /// `receipt`.
-    fn report(self, receipt: PublishReceipt, message_hash: &str) -> DeliveryReport {
-        let delivery_info = match self {
-            SendOutcome::Propagated => crate::delivery::delivery_info(message_hash),
-            SendOutcome::Failed(reason) => {
-                tracing::warn!("delivery_module failed a send: {reason}");
-                None
-            }
-        };
-        DeliveryReport {
-            receipt,
-            delivery_info,
+    /// What became of the send of `message_hash`.
+    fn outcome(self, message_hash: &str) -> Outcome {
+        match self {
+            SendOutcome::Propagated => Ok(delivery_info(message_hash)),
+            SendOutcome::Failed(reason) => Err(reason),
         }
     }
 }
 
-/// Matches delivery_module's send outcomes to the receipts of this module's
-/// sends, by message hash. An outcome can arrive before the answer that names
-/// its message.
-#[derive(Default)]
-struct SendOutcomes {
+/// Matches delivery_module's send outcomes to this module's sends, by message
+/// hash. An outcome can arrive before the answer that names its message.
+struct SendOutcomes<S> {
     /// This module's sends, neither propagated nor failed yet.
-    pending: HashMap<String, PublishReceipt>,
+    pending: HashMap<String, S>,
     /// Outcomes of messages not known to be this module's, oldest first.
     unclaimed: VecDeque<(String, SendOutcome)>,
 }
 
-impl SendOutcomes {
+impl<S> Default for SendOutcomes<S> {
+    fn default() -> Self {
+        Self {
+            pending: HashMap::new(),
+            unclaimed: VecDeque::new(),
+        }
+    }
+}
+
+impl<S> SendOutcomes<S> {
     /// Record a send delivery_module accepted from this module as
-    /// `message_hash`. Returns its report when its outcome has already arrived.
-    fn accepted(
-        &mut self,
-        message_hash: String,
-        receipt: PublishReceipt,
-    ) -> Option<DeliveryReport> {
+    /// `message_hash`. Returns it with its outcome when that has already arrived.
+    fn accepted(&mut self, message_hash: String, sent: S) -> Option<(S, Outcome)> {
         let Some(at) = self
             .unclaimed
             .iter()
             .position(|(hash, _)| *hash == message_hash)
         else {
-            self.pending.insert(message_hash, receipt);
+            self.pending.insert(message_hash, sent);
             return None;
         };
         let (_, outcome) = self.unclaimed.remove(at)?;
-        Some(outcome.report(receipt, &message_hash))
+        Some((sent, outcome.outcome(&message_hash)))
     }
 
-    /// Record a message that reached the network. Returns the report for this
-    /// module's send.
-    fn propagated(&mut self, message_hash: String) -> Option<DeliveryReport> {
+    /// Record a message that reached the network. Returns this module's send with
+    /// its outcome.
+    fn propagated(&mut self, message_hash: String) -> Option<(S, Outcome)> {
         self.settle(message_hash, SendOutcome::Propagated)
     }
 
-    /// Record a failed message. Returns the report for this module's send that
-    /// had not propagated. delivery_module also fails a message that did, as
+    /// Record a failed message. Returns this module's send, settled, if it had
+    /// not propagated. delivery_module also fails a message that did, as
     /// `NotStored` once no store node confirms it, which by then is no longer
     /// pending.
-    fn failed(&mut self, message_hash: String, reason: String) -> Option<DeliveryReport> {
+    fn failed(&mut self, message_hash: String, reason: String) -> Option<(S, Outcome)> {
         self.settle(message_hash, SendOutcome::Failed(reason))
     }
 
-    fn settle(&mut self, message_hash: String, outcome: SendOutcome) -> Option<DeliveryReport> {
-        let Some(receipt) = self.pending.remove(&message_hash) else {
+    fn settle(&mut self, message_hash: String, outcome: SendOutcome) -> Option<(S, Outcome)> {
+        let Some(sent) = self.pending.remove(&message_hash) else {
             self.hold(message_hash, outcome);
             return None;
         };
-        Some(outcome.report(receipt, &message_hash))
+        Some((sent, outcome.outcome(&message_hash)))
     }
 
     fn hold(&mut self, message_hash: String, outcome: SendOutcome) {
@@ -355,27 +316,47 @@ impl SendOutcomes {
 /// Forward the subscription requests the core made before delivery_module's node
 /// started, once it has. `subscribe` rejects until then; a request made after
 /// goes to delivery_module at once (`SdkPublisher::subscribe`).
-fn forward_subscriptions(subscribe_rx: &Receiver<String>, subscribes: &Subscribes) {
-    if !with_display(|d| d.delivery_state.started) {
+fn forward_subscriptions(subscribe_rx: &Receiver<(Subscriber, String)>) {
+    if !with_node(|n| n.delivery_state.started) {
         return;
     }
-    while let Ok(topic) = subscribe_rx.try_recv() {
-        subscribes.send(&topic);
+    while let Ok((subscriber, topic)) = subscribe_rx.try_recv() {
+        subscriber.send_if_needed(&topic);
     }
 }
 
-/// Drain the client's event stream until the client is dropped (the sender
-/// disconnects and the iterator ends). Each event is recorded in the display
-/// history, which re-emits it to consumers over IPC.
-fn run_events(events: Receiver<Event>, subscribes: Subscribes) {
-    for event in events {
+impl Consumer {
+    /// Drain the client's event stream until the client is dropped (the sender
+    /// disconnects). Each event is recorded in the display history, which re-emits
+    /// it to consumers over IPC.
+    fn run(&self, mut feeds: Receiver<Feed>) {
+        loop {
+            crossbeam_channel::select! {
+                recv(self.events) -> event => match event {
+                    Ok(event) => self.record(event, None),
+                    Err(_) => return,
+                },
+                recv(feeds) -> feed => match feed {
+                    Ok(feed) => if self.take_feed(feed).is_break() {
+                        return;
+                    },
+                    Err(_) => feeds = crossbeam_channel::never(),
+                },
+            }
+        }
+    }
+
+    /// Records one event. `sent_ms` is when the message it is about was sent,
+    /// where that is not about now.
+    pub(crate) fn record(&self, event: Event, sent_ms: Option<u64>) {
         match event {
             Event::ConversationStarted { convo_id, class } => {
                 // The core subscribed the conversation's topic before reporting it.
                 // Listing it only once delivery_module has answered means a message
                 // sent after the join reaches this node.
-                subscribes.wait_answered();
-                record_conversation_started(&convo_id, kind_for_class(class));
+                self.subscribes.wait_answered();
+                record_conversation_started(&self.account, &convo_id, kind_for_class(class));
+                self.has_new_address.store(true, Ordering::SeqCst);
             }
             Event::MessageReceived {
                 convo_id,
@@ -386,27 +367,63 @@ fn run_events(events: Receiver<Event>, subscribes: Subscribes) {
             } => {
                 // The client delivers only senders their account's log vouches for.
                 record_message_received(
+                    &self.account,
                     &convo_id,
                     &content,
                     &sender.account().to_string(),
                     &sender.signer().to_string(),
                     &message_id,
+                    sent_ms.unwrap_or_else(now_ms),
                 );
             }
             Event::ConversationMembersChanged { convo_id } => {
-                record_members_changed(&convo_id);
+                record_members_changed(&self.account, &convo_id);
             }
+            Event::MessageSent {
+                convo_id,
+                message_id,
+            } => record_message_sent(&self.account, &convo_id, &message_id),
+            Event::MessageFailed {
+                convo_id,
+                message_id,
+                reason,
+            } => {
+                let reason = reason.unwrap_or_else(|| self.reports.last_failure());
+                record_message_failed(&self.account, &convo_id, &message_id, &reason);
+            }
+            // The first comes from the peer's app by itself, the second with the
+            // peer's next message.
             Event::MessageDelivered {
                 convo_id,
                 message_id,
+            }
+            | Event::MessageAcked {
+                convo_id,
+                message_id,
+                ..
             } => {
-                record_message_delivered(&convo_id, &message_id);
+                record_message_delivered(&self.account, &convo_id, &message_id);
             }
             Event::ConversationStatusChanged { convo_id, status } => {
-                record_conversation_status_changed(&convo_id, status);
+                record_conversation_status_changed(&self.account, &convo_id, status);
             }
             Event::ConversationRejoined { convo_id } => {
-                record_conversation_rejoined(&convo_id);
+                // Invited back, the core subscribed the conversation's topic again.
+                self.subscribes.wait_answered();
+                record_conversation_rejoined(&self.account, &convo_id);
+                self.has_new_address.store(true, Ordering::SeqCst);
+            }
+            Event::ConversationDetailsChanged { convo_id }
+            | Event::GroupChangeMade { convo_id, .. } => {
+                group::record_changed(&self.account, &convo_id);
+            }
+            Event::GroupChangeFailed {
+                convo_id,
+                change,
+                reason,
+            } => group::record_change_failed(&self.account, &convo_id, &change, &reason),
+            Event::InviteLost { convo_id, accounts } => {
+                group::record_invite_lost(&self.account, &convo_id, &accounts);
             }
             Event::InboundError { message } => {
                 tracing::warn!("inbound error: {message}");
@@ -429,9 +446,9 @@ fn kind_for_class(class: ConversationClass) -> ConversationKind {
 fn handle_connection_state(status: &str) {
     // delivery_module's `connectionStateChanged` carries only a status (its
     // second field is a timestamp, not a human detail), so detail stays empty.
-    with_display_mut(|d| {
-        if let Some(next) = connection_transition(d.delivery_state.started, status) {
-            set_delivery_state(d, next, "");
+    with_node_mut(|n| {
+        if let Some(next) = connection_transition(n.delivery_state.started, status) {
+            set_delivery_state(n, next, "");
         }
     });
 }
@@ -464,9 +481,13 @@ pub(crate) fn map_connection_status(status: &str) -> DeliveryStateKind {
 
 #[cfg(test)]
 mod tests {
+    use logos_generic_chat::DeliveryInfo;
+
     use super::*;
 
-    use logos_generic_chat::{DeliveryInfo, DeliveryMsgId};
+    use logos_generic_chat::{DeliveryMsgId, PublishReceipt};
+
+    use crate::routes::Inbox;
 
     #[test]
     fn forwards_delivery_message_with_source_field() {
@@ -482,8 +503,13 @@ mod tests {
             ]),
         );
         let (tx, rx) = crossbeam_channel::unbounded();
+        let routes = Routes::default();
+        let alice = Inbox::new(tx, crossbeam_channel::unbounded().0, Scope::Kept);
+        routes
+            .join("/logos-chat/1/alice/proto", &alice, || Ok::<_, ()>(()))
+            .unwrap();
 
-        forward_message(&event, &tx, &mut SeenMessages::default());
+        forward_message(&event, &routes);
 
         let inbound = rx.try_recv().unwrap();
         assert_eq!(inbound.data, payload);
@@ -500,9 +526,9 @@ mod tests {
         }
     }
 
-    /// The receipt a report is under and the delivery id it names.
-    fn names(report: Option<DeliveryReport>) -> Option<(PublishReceipt, Option<DeliveryInfo>)> {
-        report.map(|r| (r.receipt, r.delivery_info))
+    /// A settled send, and the delivery id its client learns.
+    fn names<S>(settled: Option<(S, Outcome)>) -> Option<(S, Option<DeliveryInfo>)> {
+        settled.map(|(sent, outcome)| (sent, outcome.ok().flatten()))
     }
 
     #[test]
@@ -591,61 +617,6 @@ mod tests {
             names(outcomes.accepted("1".into(), receipt(1))),
             Some((receipt(1), None))
         );
-    }
-
-    #[test]
-    fn a_message_is_forwarded_once() {
-        let mut seen = SeenMessages::default();
-
-        assert!(seen.first_sighting("0xa"));
-        assert!(seen.first_sighting("0xb"));
-        assert!(!seen.first_sighting("0xa"));
-    }
-
-    fn fetched(hash: &str) -> MessageReceivedEvent {
-        MessageReceivedEvent {
-            message_hash: hash.into(),
-            content_topic: "/logos-chat/1/alice/proto".into(),
-            payload: b"hi".to_vec(),
-            source: "fetch".into(),
-            timestamp: 42,
-        }
-    }
-
-    #[test]
-    fn a_fetched_message_reaches_the_client_once() {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let mut seen = SeenMessages::default();
-
-        forward_unseen(fetched("0x0a0b"), &tx, &mut seen);
-        forward_unseen(fetched("0x0a0b"), &tx, &mut seen);
-
-        let inbound = rx.try_recv().unwrap();
-        assert_eq!(inbound.data, b"hi");
-        assert_eq!(inbound.delivery_info, Some(info(&[0x0a, 0x0b])));
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn a_live_copy_after_a_fetch_is_a_repeat() {
-        let (tx, _rx) = crossbeam_channel::unbounded();
-        let mut seen = SeenMessages::default();
-
-        forward_unseen(fetched("0x0a0b"), &tx, &mut seen);
-
-        assert!(!seen.first_sighting("0x0a0b"));
-    }
-
-    #[test]
-    fn the_oldest_hash_is_forgotten_at_capacity() {
-        let mut seen = SeenMessages::default();
-        for i in 0..SEEN_CAPACITY {
-            assert!(seen.first_sighting(&i.to_string()));
-        }
-
-        assert!(seen.first_sighting("one more"));
-        assert!(seen.first_sighting("0"));
-        assert!(!seen.first_sighting(&(SEEN_CAPACITY - 1).to_string()));
     }
 
     #[test]

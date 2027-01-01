@@ -1,23 +1,27 @@
 //! Singleton module state plus pure helpers.
 //!
-//! State is split across two independent locks so the fast read methods never
-//! wait on slow libchat work:
-//! * [`ModuleHandle`] (the [`module`] singleton) guards the [`Client`] and the
-//!   background worker handles. The outbound calls (create/send) take this lock
-//!   for the libchat crypto; they run on the dispatch thread and return without
-//!   blocking on the network (publish is async).
-//! * [`with_display`]/[`with_display_mut`] guard the display history
-//!   ([`Display`]): the conversation log and `chat.db` behind it, delivery
-//!   state, and cached address. The read methods
-//!   (`get_messages`/`list_conversations`/`status`/`get_address`) lock only
-//!   this, so they return promptly even while the client lock is held for a
-//!   long send.
+//! The module runs several accounts over one delivery node. What they share is
+//! here: [`ModuleState`], the workers on the node and what starting another
+//! account takes, and [`NodeState`], what the node is doing. What each account
+//! has of its own, its client and its conversations, is in `accounts`, behind
+//! locks of its own.
+//!
+//! The locks, in the order a thread may take them:
+//! 1. the module lock ([`module`]), for the lifecycle: init, shutdown, and
+//!    starting or removing an account, network calls included;
+//! 2. an account's sending lock, held from sending a message until it is
+//!    recorded;
+//! 3. that account's client lock, held across libchat work;
+//! 4. its display lock, which the read methods take alone;
+//! 5. the node lock ([`with_node`]) or the routes' (`routes`), each held for a
+//!    lookup or an update.
 //!
 //! A mutation locks the client (for the libchat call) then the display (to
-//! record the result) — never the reverse — so the two locks can't deadlock.
-//! Inbound decryption runs inside the client's own worker; the event consumer
-//! takes only the display lock to record the result, so it never waits on the
-//! client lock either.
+//! record the result), never the reverse, so the two can't deadlock. No thread
+//! holds the locks of two accounts, so one account's slow call never blocks
+//! another's. Inbound decryption runs inside each client's own worker. Its event
+//! consumer takes only the display lock to record a message, and the client lock
+//! too where it reads what libchat says of a group.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -25,31 +29,18 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use components::{CachedAuth, HttpAuthClient};
-use logos_account::Account;
 use logos_generic_chat::{ChatClient, ContactRegistry, SqliteStore};
-use rusqlite::Connection;
 
-use crate::delivery::{SdkDelivery, SdkPublisher, Subscribes};
+use crate::accounts::Wiring;
+use crate::delivery::{SdkDelivery, SdkPublisher};
 use crate::names::Names;
-use crate::persistence::AppState;
 
-/// The chat client as this module configures it: an installation of the
-/// account kept in `chat.db`, the delivery_module-backed [`SdkDelivery`]
-/// transport, the devnet contact registry and account logs, and an in-memory
-/// store. Its conversations last one session (see
-/// [`LIBCHAT_PERSISTENCE_ENABLED`]).
+/// The chat client as this module configures it: an installation of one
+/// account, the delivery_module-backed [`SdkDelivery`] transport, the devnet
+/// contact registry and account logs, and a store beside the account's
+/// `chat.db`, or in memory for a temporary account.
 pub(crate) type Client =
     ChatClient<SdkDelivery, ContactRegistry<SdkPublisher>, CachedAuth<HttpAuthClient>, SqliteStore>;
-
-/// Whether libchat's state persists across restarts. Off: the installation and
-/// MLS/crypto state are ephemeral. DirectV1 has no reload path in libchat yet
-/// (a DirectV1 conversation's MLS state is never reloaded), so persisting would
-/// strand crypto state a restart can't resume. The SQLCipher store
-/// (`identity.db`) is kept behind this switch; flip it on once libchat can
-/// reload DirectV1 state. The module's own state in `chat.db` persists
-/// regardless, so a conversation from a previous session reads back as history
-/// only.
-pub(crate) const LIBCHAT_PERSISTENCE_ENABLED: bool = false;
 
 // ── Delivery state ──────────────────────────────────────────────────────────
 
@@ -119,26 +110,19 @@ impl DeliveryState {
     }
 }
 
-// ── ModuleState (client lock) ──────────────────────────────────────────────────
+// ── ModuleState (module lock) ─────────────────────────────────────────────────
 
 pub(crate) struct ModuleState {
-    pub client: Client,
-    /// The account kept in `chat.db`, which `set_display_name` publishes under.
-    pub account: Account<HttpAuthClient>,
+    /// What starting another account takes.
+    pub wiring: Wiring,
     /// Signal flag for the inbound bridge worker. The worker observes this between
     /// poll iterations so shutdown() bounds wait time at one poll period.
     pub inbound_stop: Arc<AtomicBool>,
-    /// Inbound bridge worker handle (delivery_module events → client, connection
+    /// Inbound bridge worker handle (delivery_module events → clients, connection
     /// state, subscription forwarding). `Option` so `shutdown()` can `take()` it
     /// before `join`-ing while still under the module mutex.
     pub inbound_thread: Option<JoinHandle<()>>,
-    /// Event consumer worker handle. Drains the client's `Receiver<Event>`; it
-    /// exits once the client is dropped and the event sender disconnects.
-    pub event_thread: Option<JoinHandle<()>>,
-    /// The subscriptions delivery_module has not answered, which the event
-    /// consumer waits on; `shutdown()` closes them before joining it.
-    pub subscribes: Subscribes,
-    /// Display-name worker handle. It exits once `Display::names` is reset,
+    /// Display-name worker handle. It exits once `NodeState::names` is reset,
     /// after at most the registry read in flight.
     pub names_thread: Option<JoinHandle<()>>,
 }
@@ -203,56 +187,41 @@ pub(crate) fn module() -> &'static ModuleHandle {
     MODULE.get_or_init(ModuleHandle::new)
 }
 
-// ── Display (display lock) ──────────────────────────────────────────────────
+// ── NodeState (node lock) ─────────────────────────────────────────────────────
 
-/// Everything the read methods need, behind its own lock so they never wait on
-/// the client lock. Populated by `actions::initialize`, mutated after each
-/// libchat op (and by the client-free mutators), reset on shutdown.
-pub(crate) struct Display {
-    pub state: AppState,
-    /// `chat.db`, which holds `state` and the messages (see `persistence`).
-    /// `None` until `actions::initialize` opens it.
-    pub chat_db: Option<Connection>,
+/// What every account shares and the read methods need, behind a lock held only
+/// for a lookup or an update. Seeded by `actions::initialize`, reset on shutdown.
+pub(crate) struct NodeState {
     pub delivery_state: DeliveryState,
-    /// The account's address (libchat `ChatClient::addr`), cached so
-    /// `get_address` needn't touch the client. A peer needs this value to open a
-    /// DirectV1 conversation with this account.
-    pub address: String,
-    /// The account's own name, as its log last published it, so the account's
-    /// own address is never read back from the registry.
-    pub own_name: String,
+    /// Names are public and read by address, so one cache serves every account.
     pub names: Names,
 }
 
-impl Default for Display {
+impl Default for NodeState {
     fn default() -> Self {
         Self {
-            state: AppState::default(),
-            chat_db: None,
             delivery_state: DeliveryState::stopped(),
-            address: String::new(),
-            own_name: String::new(),
             names: Names::default(),
         }
     }
 }
 
-static DISPLAY: OnceLock<Mutex<Display>> = OnceLock::new();
+static NODE: OnceLock<Mutex<NodeState>> = OnceLock::new();
 
-fn display() -> &'static Mutex<Display> {
-    DISPLAY.get_or_init(|| Mutex::new(Display::default()))
+fn node() -> &'static Mutex<NodeState> {
+    NODE.get_or_init(|| Mutex::new(NodeState::default()))
 }
 
-/// Read the display state. `panic = "abort"` makes lock poisoning unreachable;
+/// Read the node state. `panic = "abort"` makes lock poisoning unreachable;
 /// the `into_inner` recovery is a belt-and-braces no-op rather than a panic.
-pub(crate) fn with_display<R>(f: impl FnOnce(&Display) -> R) -> R {
-    let guard = display().lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn with_node<R>(f: impl FnOnce(&NodeState) -> R) -> R {
+    let guard = node().lock().unwrap_or_else(|e| e.into_inner());
     f(&guard)
 }
 
-/// Mutate the display state. See [`with_display`] on poisoning.
-pub(crate) fn with_display_mut<R>(f: impl FnOnce(&mut Display) -> R) -> R {
-    let mut guard = display().lock().unwrap_or_else(|e| e.into_inner());
+/// Mutate the node state. See [`with_node`] on poisoning.
+pub(crate) fn with_node_mut<R>(f: impl FnOnce(&mut NodeState) -> R) -> R {
+    let mut guard = node().lock().unwrap_or_else(|e| e.into_inner());
     f(&mut guard)
 }
 

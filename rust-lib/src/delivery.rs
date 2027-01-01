@@ -1,4 +1,5 @@
 //! `Transport` impl bridging the client's delivery boundary to delivery_module.
+//! Each account's client has its own, over the one [`Node`].
 //!
 //! `publish` forwards each outbound envelope to delivery_module; `subscribe` sends
 //! the core's interest in a delivery address to delivery_module, queued until the
@@ -8,8 +9,9 @@
 //! on the Store nodes delivery_module names, and hands what it finds to the bridge.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Instant;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -22,7 +24,20 @@ use logos_rust_sdk::LogosError;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::anonymity;
 use crate::delivery_module::MessageReceivedEvent;
+use crate::mix_parts;
+use crate::privacy::Scope;
+use crate::reports::{inviting, Outcome, Reports};
+use crate::routes::{Inbox, Routes};
+
+/// `MessageReceivedEvent::source` of a message delivery_module fetched from Store
+/// for a gap it noticed.
+pub(crate) const SOURCE_HISTORY: &str = "history";
+/// And of two this module makes up: a message it asked Store for, and one that an
+/// account of this module sent.
+pub(crate) const SOURCE_FETCH: &str = "fetch";
+pub(crate) const SOURCE_LOCAL: &str = "local";
 
 /// The single home for chat's content-topic scheme. Both the outbound topic
 /// ([`content_topic_for`]) and the inbound prefix filter (`inbound.rs`) derive
@@ -55,6 +70,60 @@ pub(crate) fn delivery_outcome(res: Result<Value, LogosError>) -> Result<Value, 
             .unwrap_or("no reason given")
             .to_owned()),
         None => Err(format!("not a result envelope: {envelope}")),
+    }
+}
+
+/// What delivery_module answers a call, which [`delivery_outcome`] reads.
+pub(crate) type Answer = Box<dyn FnOnce(Result<Value, LogosError>) + Send>;
+
+/// The node the accounts share, as their transports call it. `answer` is called
+/// once, later and on another thread.
+pub(crate) trait Node: std::fmt::Debug + Send + Sync {
+    fn send(&self, topic: &str, payload: &[u8], answer: Answer);
+    fn subscribe(&self, topic: &str, answer: Answer);
+    fn unsubscribe(&self, topic: &str, answer: Answer);
+    /// delivery_module's `getNodeInfo`.
+    fn info(&self, id: &str, answer: Answer);
+    /// Asks the Store node at the multiaddr `store_node`.
+    fn store_query(&self, query: &str, store_node: &str, answer: Answer);
+}
+
+/// delivery_module's node.
+#[derive(Debug)]
+pub(crate) struct DeliveryModuleNode;
+
+impl Node for DeliveryModuleNode {
+    fn send(&self, topic: &str, payload: &[u8], answer: Answer) {
+        crate::modules()
+            .delivery_module
+            .send_async(topic, payload, answer);
+    }
+
+    fn subscribe(&self, topic: &str, answer: Answer) {
+        crate::modules()
+            .delivery_module
+            .subscribe_async(topic, answer);
+    }
+
+    fn unsubscribe(&self, topic: &str, answer: Answer) {
+        crate::modules()
+            .delivery_module
+            .unsubscribe_async(topic, answer);
+    }
+
+    fn info(&self, id: &str, answer: Answer) {
+        crate::modules()
+            .delivery_module
+            .get_node_info_async(id, answer);
+    }
+
+    fn store_query(&self, query: &str, store_node: &str, answer: Answer) {
+        crate::modules().delivery_module.store_query_async(
+            query,
+            store_node,
+            FETCH_TIMEOUT_MS,
+            answer,
+        );
     }
 }
 
@@ -118,6 +187,10 @@ impl DeliveryService for SdkDelivery {
         self.publisher.subscribe(delivery_address)
     }
 
+    fn unsubscribe(&mut self, delivery_address: &str) -> Result<(), String> {
+        self.publisher.unsubscribe(delivery_address)
+    }
+
     fn fetch_messages(
         &mut self,
         delivery_address: &str,
@@ -146,105 +219,135 @@ impl Transport for SdkDelivery {
 /// publishes holds its own handle without a second claim on the inbound stream.
 #[derive(Clone, Debug)]
 pub(crate) struct SdkPublisher {
+    /// Sends the core's subscriptions.
+    pub(crate) subscriber: Subscriber,
     /// Subscription requests the core makes before the node has started, drained
     /// by the inbound worker once it has.
-    subscribe_tx: Sender<String>,
-    /// The subscriptions sent to delivery_module, until it answers them.
-    subscribes: Subscribes,
-    /// The message hash delivery_module returned for each send, with the receipt
-    /// `publish` returned for it, for the inbound worker to match against what
-    /// delivery_module reports of the send later.
-    accepted_tx: Sender<(String, PublishReceipt)>,
-    /// Where a send delivery_module refused is reported.
-    reports_tx: Sender<DeliveryReport>,
+    pub(crate) subscribe_tx: Sender<(Subscriber, String)>,
+    /// What the client's inbound channel gets, for the routes to fill.
+    pub(crate) inbox: Arc<Inbox>,
+    /// The message hash delivery_module returned for each send, for the inbound
+    /// worker to match against what delivery_module reports of the send later.
+    pub(crate) accepted_tx: Sender<(String, Sent)>,
+    /// Where what became of this account's sends is reported.
+    pub(crate) reports: Reports,
     /// Where the messages a fetch finds go, for the bridge to forward.
-    fetched_tx: Sender<MessageReceivedEvent>,
+    pub(crate) fetched_tx: Sender<MessageReceivedEvent>,
     /// Numbers the receipts `publish` returns.
-    sends: Arc<AtomicU64>,
+    pub(crate) sends: Arc<AtomicU64>,
+    /// The addresses the core unsubscribed since [`Self::take_dropped`].
+    pub(crate) dropped: Arc<Mutex<Vec<String>>>,
 }
 
 impl SdkPublisher {
-    pub(crate) fn new(
-        subscribe_tx: Sender<String>,
-        subscribes: Subscribes,
-        accepted_tx: Sender<(String, PublishReceipt)>,
-        reports_tx: Sender<DeliveryReport>,
-        fetched_tx: Sender<MessageReceivedEvent>,
-    ) -> Self {
-        Self {
-            subscribe_tx,
-            subscribes,
-            accepted_tx,
-            reports_tx,
-            fetched_tx,
-            sends: Arc::default(),
+    /// Routes nothing to the account any more, and unsubscribes the topics no
+    /// other account needs.
+    pub(crate) fn leave(&self) {
+        let Subscriber { routes, .. } = &self.subscriber;
+        routes.leave(&self.inbox, |_| true, |topic| self.subscriber.stop(topic));
+    }
+
+    /// The addresses the core unsubscribed since the last call. What they get later,
+    /// if it subscribes them again, the account doesn't hear until then.
+    pub(crate) fn take_dropped(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock_dropped())
+    }
+
+    fn lock_dropped(&self) -> MutexGuard<'_, Vec<String>> {
+        self.dropped.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Publishes the invites that failed a while ago again.
+    pub(crate) fn invite_again(&self) {
+        for envelope in self.reports.invites_due(Instant::now()) {
+            let kept = envelope.clone();
+            if let Err(e) = inviting(|| self.clone().publish(envelope)) {
+                tracing::warn!("sending an invite again failed: {e}");
+                self.reports.keep_failed_invite(kept);
+            }
         }
     }
-}
 
-/// The subscriptions sent to delivery_module that it has not answered yet. The
-/// event consumer lists a conversation the core reports started only once this
-/// is empty (`inbound::run_events`), so the conversation's topic is live by
-/// then.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Subscribes(Arc<(Mutex<SubscribesState>, Condvar)>);
+    fn next_receipt(&self) -> PublishReceipt {
+        PublishReceipt::from(
+            self.sends
+                .fetch_add(1, Ordering::Relaxed)
+                .to_be_bytes()
+                .to_vec(),
+        )
+    }
 
-#[derive(Debug, Default)]
-struct SubscribesState {
-    unanswered: usize,
-    closed: bool,
-}
-
-impl Subscribes {
-    /// Subscribes `topic` with delivery_module, counted until it answers.
-    pub(crate) fn send(&self, topic: &str) {
-        self.sent();
-        let subscribes = self.clone();
-        crate::modules()
-            .delivery_module
-            .subscribe_async(topic, move |res| {
-                if let Err(e) = delivery_outcome(res) {
-                    tracing::error!("delivery_module.subscribe failed: {e}");
+    /// Hands `payload` to delivery_module as one message, whose outcome is
+    /// reported under `receipt`, and to the other accounts on `topic`. Where
+    /// nothing may leave openly, the node is asked first if it is still the one
+    /// known to see to that.
+    fn send(&self, topic: &str, payload: Vec<u8>, receipt: PublishReceipt) {
+        if !anonymity::is_required() {
+            self.send_now(topic, payload, receipt);
+            return;
+        }
+        let (publisher, topic) = (self.clone(), topic.to_owned());
+        self.subscriber.node.info(
+            "PeerId",
+            Box::new(move |res| {
+                let checked = delivery_outcome(res).and_then(|id| match id.as_str() {
+                    Some(id) => anonymity::check_node(id),
+                    None => Err(format!("PeerId is not text: {id}")),
+                });
+                match checked {
+                    Ok(()) => publisher.send_now(&topic, payload, receipt),
+                    Err(e) => publisher.reports.settle(receipt, Err(e)),
                 }
-                subscribes.answered();
-            });
+            }),
+        );
     }
 
-    /// Returns once delivery_module has answered every subscription sent so far,
-    /// or once [`Self::close`] is called.
-    pub(crate) fn wait_answered(&self) {
-        let (state, changed) = &*self.0;
-        let state = state.lock().unwrap_or_else(|e| e.into_inner());
-        let _state = changed
-            .wait_while(state, |s| s.unanswered > 0 && !s.closed)
-            .unwrap_or_else(|e| e.into_inner());
+    fn send_now(&self, topic: &str, payload: Vec<u8>, receipt: PublishReceipt) {
+        let accepted_tx = self.accepted_tx.clone();
+        let (routes, inbox) = (self.subscriber.routes.clone(), self.inbox.clone());
+        let sent = Sent {
+            receipt,
+            reports: self.reports.clone(),
+        };
+        let mut message = MessageReceivedEvent {
+            message_hash: String::new(),
+            content_topic: topic.to_owned(),
+            payload,
+            source: SOURCE_LOCAL.to_owned(),
+            timestamp: 0,
+        };
+        let payload = message.payload.clone();
+        self.subscriber.node.send(
+            topic,
+            &payload,
+            Box::new(move |res| {
+                let refused = match delivery_outcome(res) {
+                    Ok(Value::String(message_hash)) => {
+                        message.message_hash.clone_from(&message_hash);
+                        routes.deliver_from(&inbox, &message);
+                        if accepted_tx.send((message_hash, sent.clone())).is_ok() {
+                            return;
+                        }
+                        // The bridge has stopped, so nothing else will report the send.
+                        "delivery_module accepted a send nothing will report".to_owned()
+                    }
+                    Ok(other) => format!("delivery_module.send returned no message hash: {other}"),
+                    Err(e) => e,
+                };
+                sent.settle(Err(refused));
+            }),
+        );
     }
 
-    /// Ends every wait for good. Shutdown calls it before joining the event
-    /// consumer: delivery_module answers on the thread shutdown blocks.
-    pub(crate) fn close(&self) {
-        self.update(|s| s.closed = true);
-    }
-
-    fn sent(&self) {
-        self.update(|s| s.unanswered += 1);
-    }
-
-    fn answered(&self) {
-        self.update(|s| s.unanswered = s.unanswered.saturating_sub(1));
-    }
-
-    fn update(&self, change: impl FnOnce(&mut SubscribesState)) {
-        let (state, changed) = &*self.0;
-        change(&mut state.lock().unwrap_or_else(|e| e.into_inner()));
-        changed.notify_all();
-    }
-}
-
-impl DeliveryService for SdkPublisher {
-    type Error = String;
-
-    fn publish(&mut self, envelope: AddressedEnvelope) -> Result<PublishedId, String> {
+    /// Publishes `envelope` under `receipt`. Every send of the chat core ends
+    /// here, the ones of its own accord too, so this is where none can leave
+    /// openly against the caller's setting.
+    fn publish_as(
+        &self,
+        receipt: &PublishReceipt,
+        envelope: AddressedEnvelope,
+    ) -> Result<(), String> {
+        anonymity::check()?;
         // Topic derived from the recipient's delivery address; send_async base64url-
         // encodes the envelope onto the lp_* wire.
         let topic = content_topic_for(&envelope.delivery_address);
@@ -253,52 +356,194 @@ impl DeliveryService for SdkPublisher {
         // becomes of the payload is reported under it: its id once delivery_module
         // reports the message hash the callback receives as propagated, or none
         // when the send fails.
-        let receipt = PublishReceipt::from(
-            self.sends
-                .fetch_add(1, Ordering::Relaxed)
-                .to_be_bytes()
-                .to_vec(),
-        );
-        let accepted_tx = self.accepted_tx.clone();
-        let reports_tx = self.reports_tx.clone();
-        let sent = receipt.clone();
-        crate::modules()
-            .delivery_module
-            .send_async(&topic, &envelope.data, move |res| {
-                match delivery_outcome(res) {
-                    Ok(Value::String(message_hash)) => {
-                        if accepted_tx.send((message_hash, sent.clone())).is_ok() {
-                            return;
-                        }
-                        // The bridge has stopped, so nothing else will report the send.
-                        tracing::warn!("delivery_module accepted a send nothing will report");
-                    }
-                    Ok(other) => {
-                        tracing::error!("delivery_module.send returned no message hash: {other}")
-                    }
-                    Err(e) => tracing::error!("delivery_module.send failed: {e}"),
+        let messages = if anonymity::mix_only() {
+            mix_parts::split(envelope.data)?
+        } else {
+            vec![envelope.data]
+        };
+        let parts: Vec<_> = match messages.len() {
+            1 => Vec::new(),
+            several => (0..several).map(|_| self.next_receipt()).collect(),
+        };
+        let receipts = match parts.as_slice() {
+            [] => vec![receipt.clone()],
+            parts => parts.to_vec(),
+        };
+        let publisher = self.clone();
+        self.reports.in_turn(receipt.clone(), parts, move || {
+            for (message, receipt) in messages.into_iter().zip(receipts) {
+                publisher.send(&topic, message, receipt);
+            }
+        });
+        Ok(())
+    }
+}
+
+/// A payload `publish` handed to delivery_module, for reporting to the account
+/// that sent it.
+#[derive(Clone, Debug)]
+pub(crate) struct Sent {
+    /// What `publish` returned for it.
+    receipt: PublishReceipt,
+    reports: Reports,
+}
+
+impl Sent {
+    /// Reports what became of it.
+    pub(crate) fn settle(self, outcome: Outcome) {
+        self.reports.settle(self.receipt, outcome);
+    }
+}
+
+/// Subscribes one account's topics with the node, and counts them in
+/// [`Subscribes`] until it answers.
+#[derive(Clone, Debug)]
+pub(crate) struct Subscriber {
+    pub(crate) node: Arc<dyn Node>,
+    pub(crate) routes: Routes,
+    pub(crate) subscribes: Subscribes,
+    pub(crate) scope: Scope,
+}
+
+impl Subscriber {
+    /// Unsubscribes `topic` with delivery_module.
+    fn stop(&self, topic: &str) {
+        let scope = self.scope;
+        self.node.unsubscribe(
+            topic,
+            Box::new(move |res| {
+                if let Err(e) = delivery_outcome(res) {
+                    let _scope = scope.enter();
+                    tracing::warn!("delivery_module.unsubscribe failed: {e}");
                 }
-                // The receiver is the client's worker; if it has gone away the client is
-                // being dropped, so a failed send is benign.
-                let _ = reports_tx.send(DeliveryReport {
-                    receipt: sent,
-                    delivery_info: None,
-                });
-            });
+            }),
+        );
+    }
+
+    /// Subscribes `topic` with delivery_module, unless no account needs it any
+    /// more.
+    pub(crate) fn send_if_needed(&self, topic: &str) {
+        if self.routes.needed(topic) {
+            self.send(topic);
+        }
+    }
+
+    fn send(&self, topic: &str) {
+        self.subscribes.sent();
+        let this = self.clone();
+        let asked = topic.to_owned();
+        self.node.subscribe(
+            topic,
+            Box::new(move |res| {
+                if let Err(e) = delivery_outcome(res) {
+                    let _scope = this.scope.enter();
+                    tracing::error!("delivery_module.subscribe failed: {e}");
+                    this.routes.refused(&asked);
+                }
+                this.subscribes.answered();
+            }),
+        );
+    }
+}
+
+/// The subscriptions sent to delivery_module that it has not answered yet, by
+/// any account. An event consumer lists a conversation the core reports started
+/// only once this is empty (`inbound::run_events`), so the conversation's topic
+/// is live by then, also when another account subscribed it.
+///
+/// A clone waits for the same subscriptions and closes with this one;
+/// [`Self::for_account`] closes on its own.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Subscribes {
+    unanswered: Arc<(Mutex<usize>, Condvar)>,
+    closed: Arc<AtomicBool>,
+}
+
+impl Subscribes {
+    /// A handle on the same subscriptions, for an account to close.
+    pub(crate) fn for_account(&self) -> Self {
+        Self {
+            unanswered: self.unanswered.clone(),
+            closed: Arc::default(),
+        }
+    }
+
+    /// Returns once delivery_module has answered every subscription sent so far,
+    /// or once [`Self::close`] is called.
+    pub(crate) fn wait_answered(&self) {
+        let (unanswered, changed) = &*self.unanswered;
+        let unanswered = unanswered.lock().unwrap_or_else(|e| e.into_inner());
+        let _unanswered = changed
+            .wait_while(unanswered, |n| {
+                *n > 0 && !self.closed.load(Ordering::SeqCst)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
+    /// Ends every wait for good. Ending an account calls it before joining its
+    /// event consumer: delivery_module answers on the thread that blocks.
+    pub(crate) fn close(&self) {
+        self.update(|_| self.closed.store(true, Ordering::SeqCst));
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    fn sent(&self) {
+        self.update(|n| *n += 1);
+    }
+
+    fn answered(&self) {
+        self.update(|n| *n = n.saturating_sub(1));
+    }
+
+    fn update(&self, change: impl FnOnce(&mut usize)) {
+        let (unanswered, changed) = &*self.unanswered;
+        change(&mut unanswered.lock().unwrap_or_else(|e| e.into_inner()));
+        changed.notify_all();
+    }
+}
+
+impl DeliveryService for SdkPublisher {
+    type Error = String;
+
+    fn publish(&mut self, envelope: AddressedEnvelope) -> Result<PublishedId, String> {
+        let receipt = self.next_receipt();
+        self.reports.keep_invite(&receipt, &envelope);
+        self.publish_as(&receipt, envelope)?;
         Ok(PublishedId::Pending(receipt))
     }
 
     fn subscribe(&mut self, delivery_address: &str) -> Result<(), String> {
         let topic = content_topic_for(delivery_address);
-        // delivery_module refuses a subscribe until its node has started, and the
-        // core subscribes its inbound addresses at construction, before the node
-        // exists. Those wait for the inbound worker (`inbound::forward_subscriptions`).
-        if !crate::module::with_display(|d| d.delivery_state.started) {
-            return self.subscribe_tx.send(topic).map_err(|e| e.to_string());
-        }
-        // The core subscribes a conversation it joins before it reports it, so a
-        // subscribe sent now is counted before the conversation is listed.
-        self.subscribes.send(&topic);
+        let started = crate::module::with_node(|n| n.delivery_state.started);
+        self.subscriber.routes.join(&topic, &self.inbox, || {
+            // delivery_module refuses a subscribe until its node has started, and the
+            // core subscribes its inbound addresses at construction, before the node
+            // exists. Those wait for the inbound worker (`inbound::forward_subscriptions`).
+            if !started {
+                return self
+                    .subscribe_tx
+                    .send((self.subscriber.clone(), topic.clone()))
+                    .map_err(|e| e.to_string());
+            }
+            // The core subscribes a conversation it joins before it reports it, so a
+            // subscribe sent now is counted before the conversation is listed.
+            self.subscriber.send(&topic);
+            Ok(())
+        })
+    }
+
+    fn unsubscribe(&mut self, delivery_address: &str) -> Result<(), String> {
+        let topic = content_topic_for(delivery_address);
+        let Subscriber { routes, .. } = &self.subscriber;
+        routes.leave(
+            &self.inbox,
+            |held| held == topic,
+            |topic| self.subscriber.stop(topic),
+        );
+        self.lock_dropped().push(delivery_address.to_owned());
         Ok(())
     }
 
@@ -314,15 +559,19 @@ impl DeliveryService for SdkPublisher {
         let fetch = Fetch {
             query: store_query(delivery_msg_ids),
             fetched_tx: self.fetched_tx.clone(),
+            node: self.subscriber.node.clone(),
+            scope: self.subscriber.scope,
         };
-        crate::modules()
-            .delivery_module
-            .get_node_info_async("StoreNodes", move |res| {
+        self.subscriber.node.info(
+            "StoreNodes",
+            Box::new(move |res| {
+                let _scope = fetch.scope.enter();
                 match delivery_outcome(res).and_then(|nodes| store_nodes(&nodes)) {
                     Ok(nodes) => fetch.ask(nodes),
                     Err(e) => tracing::warn!("fetch: delivery_module named no Store node: {e}"),
                 }
-            });
+            }),
+        );
         Ok(())
     }
 }
@@ -335,53 +584,61 @@ const FETCH_TIMEOUT_MS: i64 = 10_000;
 struct Fetch {
     query: Value,
     fetched_tx: Sender<MessageReceivedEvent>,
+    node: Arc<dyn Node>,
+    /// The account's that is missing them.
+    scope: Scope,
 }
 
 impl Fetch {
     /// Asks the first of `nodes`, and the next once it fails. A page with a cursor
     /// sends the query for the next page to the same node.
     fn ask(mut self, mut nodes: VecDeque<String>) {
-        let Some(node) = nodes.front().cloned() else {
+        let Some(store_node) = nodes.front().cloned() else {
             tracing::warn!("fetch: no Store node answered");
             return;
         };
         let query = self.query.to_string();
-        crate::modules().delivery_module.store_query_async(
+        let node = self.node.clone();
+        node.store_query(
             &query,
-            &node,
-            FETCH_TIMEOUT_MS,
-            move |res| match delivery_outcome(res).and_then(|page| store_page(&page)) {
-                Ok(page) => {
-                    for message in page
-                        .messages
-                        .into_iter()
-                        .filter_map(StoredMessage::received)
-                    {
-                        // The receiver is the bridge; if it has gone away the module
-                        // is stopping, so a lost fetch is benign.
-                        let _ = self.fetched_tx.send(message);
+            &store_node,
+            Box::new(move |res| {
+                let _scope = self.scope.enter();
+                match delivery_outcome(res).and_then(|page| store_page(&page)) {
+                    Ok(page) => {
+                        for message in page
+                            .messages
+                            .into_iter()
+                            .filter_map(StoredMessage::received)
+                        {
+                            // The receiver is the bridge; if it has gone away the module
+                            // is stopping, so a lost fetch is benign.
+                            let _ = self.fetched_tx.send(message);
+                        }
+                        if let Some(cursor) = page.pagination_cursor {
+                            self.query["paginationCursor"] = cursor.into();
+                            self.ask(nodes);
+                        }
                     }
-                    if let Some(cursor) = page.pagination_cursor {
-                        self.query["paginationCursor"] = cursor.into();
+                    Err(e) => {
+                        if let Some(failed) = nodes.pop_front() {
+                            tracing::warn!("fetch: Store node {failed} failed: {e}");
+                        }
                         self.ask(nodes);
                     }
                 }
-                Err(e) => {
-                    if let Some(failed) = nodes.pop_front() {
-                        tracing::warn!("fetch: Store node {failed} failed: {e}");
-                    }
-                    self.ask(nodes);
-                }
-            },
+            }),
         );
     }
 }
 
 /// The `storeQuery` JSON that returns the messages `ids` name, with their data.
 fn store_query(ids: &[DeliveryMsgId]) -> Value {
+    // The id of a payload published in parts is the hashes of all of them.
     let hashes: Vec<String> = ids
         .iter()
-        .map(|id| format!("0x{}", hex::encode(id.as_bytes())))
+        .flat_map(|id| id.as_bytes().chunks(mix_parts::DELIVERY_ID_LEN))
+        .map(|hash| format!("0x{}", hex::encode(hash)))
         .collect();
     // logos-delivery requires the request id and the paging direction; it fills in
     // an empty request id itself.
@@ -394,7 +651,7 @@ fn store_query(ids: &[DeliveryMsgId]) -> Value {
 }
 
 /// The multiaddrs delivery_module's `StoreNodes` node info lists, as JSON text.
-fn store_nodes(value: &Value) -> Result<VecDeque<String>, String> {
+pub(crate) fn store_nodes(value: &Value) -> Result<VecDeque<String>, String> {
     let text = value
         .as_str()
         .ok_or_else(|| format!("StoreNodes is not text: {value}"))?;
@@ -402,7 +659,7 @@ fn store_nodes(value: &Value) -> Result<VecDeque<String>, String> {
 }
 
 /// One page of a `storeQuery` answer, as JSON text.
-fn store_page(value: &Value) -> Result<StorePage, String> {
+pub(crate) fn store_page(value: &Value) -> Result<StorePage, String> {
     let text = value
         .as_str()
         .ok_or_else(|| format!("storeQuery's answer is not text: {value}"))?;
@@ -411,15 +668,15 @@ fn store_page(value: &Value) -> Result<StorePage, String> {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StorePage {
-    messages: Vec<StoredMessage>,
+pub(crate) struct StorePage {
+    pub(crate) messages: Vec<StoredMessage>,
     /// Set while more pages follow.
-    pagination_cursor: Option<String>,
+    pub(crate) pagination_cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StoredMessage {
+pub(crate) struct StoredMessage {
     message_hash: String,
     message: Option<StoredPayload>,
 }
@@ -436,7 +693,7 @@ struct StoredPayload {
 
 impl StoredMessage {
     /// The message as the bridge takes a received one.
-    fn received(self) -> Option<MessageReceivedEvent> {
+    pub(crate) fn received(self) -> Option<MessageReceivedEvent> {
         let Some(message) = self.message else {
             tracing::warn!(
                 "fetch: Store returned {} without its data",
@@ -452,7 +709,7 @@ impl StoredMessage {
             message_hash: self.message_hash,
             content_topic: message.content_topic,
             payload,
-            source: "fetch".to_owned(),
+            source: SOURCE_FETCH.to_owned(),
             timestamp: message.timestamp,
         })
     }
@@ -498,6 +755,19 @@ mod tests {
         subscribes.sent();
         subscribes.close();
         assert!(wait_ends(&subscribes, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn an_account_that_closes_ends_its_own_waits_only() {
+        let subscribes = Subscribes::default();
+        let (saro, raya) = (subscribes.for_account(), subscribes.for_account());
+        saro.sent();
+        saro.close();
+
+        assert!(wait_ends(&saro, Duration::from_secs(5)));
+        assert!(!wait_ends(&raya, Duration::from_millis(100)));
+        saro.answered();
+        assert!(wait_ends(&raya, Duration::from_secs(5)));
     }
 
     #[test]
@@ -569,6 +839,19 @@ mod tests {
                 "paginationForward": false,
                 "messageHashes": ["0x0a0b", "0xff"],
             })
+        );
+    }
+
+    #[test]
+    fn a_fetch_asks_for_every_part_of_a_payload() {
+        let (a, b) = ([0x0a; 32], [0x0b; 32]);
+        let query = store_query(&[DeliveryMsgId::from([a, b].concat())]);
+        assert_eq!(
+            query["messageHashes"],
+            json!([
+                format!("0x{}", "0a".repeat(32)),
+                format!("0x{}", "0b".repeat(32))
+            ])
         );
     }
 

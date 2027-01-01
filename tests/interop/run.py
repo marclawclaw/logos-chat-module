@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Checks that this fork and Logos' released chat_module understand each other.
 
-  tests/interop/run.py [check...]     all checks, if none is named: direct typed group-ours group-made-here group-made-there
+  tests/interop/run.py [check...]     all checks, if none is named: direct typed status replies identities restart group-ours
+                                      group-run group-made-here group-made-there resend
 
-Two people run this fork and one runs Logos' release, each in a logosctl daemon of their own, on a network that only
+Four people run this fork and one runs Logos' release, each in a logosctl daemon of their own, on a network that only
 they are in: one delivery node, and a stand-in for the contact registry. Needs Linux, Nix with flakes, and Python 3.
-A group takes about two minutes to let somebody in, and the checks for groups run side by side.
+A group takes about two minutes for each change, and the checks run side by side, but for the one that takes the
+network down. All of them take about 20 minutes, most of it in group-run.
 
 Groups with the release are known not to work (KNOWN). It fails if a check has another outcome than expected, also if one
 of those starts to work: then take it out of KNOWN and out of the README's table.
@@ -86,6 +88,13 @@ class Daemon:
             self.ctl("install", str(package), "-y")
         self.ctl("module", "load", module)
 
+    def stop(self):
+        self.ctl("daemon", "stop")
+
+    def start(self):
+        self.ctl("daemon", "start", "--detach")
+        self.ctl("module", "load", self.module)
+
     def ctl(self, *args):
         done = subprocess.run([self.logosctl, "--json", "--config-dir", f"{self.home}/logos", *args], cwd=self.home, env=self.env,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90)
@@ -106,6 +115,12 @@ class Daemon:
         return reply
 
 
+class Boot(Daemon):
+    def serve(self):
+        self.call("createNode", self.config)
+        self.call("start")
+
+
 class Person(Daemon):
     def online(self):
         self.call("init", 'json:{"delivery_preset":"logos.dev"}')
@@ -113,8 +128,29 @@ class Person(Daemon):
         self.address = self.call("get_address")
         return self
 
+    def chat(self, chat):
+        return next((c for c in self.call("list_conversations") if c["convo_id"] == chat), None)
+
+    def roster(self, chat):
+        return {m["address"]: m["role"] for m in self.call("list_group_members", chat) if not m["pending"]}
+
+    def refused(self, reason, method, *args):
+        try:
+            self.call(method, *args)
+        except Failed as e:
+            if reason not in str(e):
+                raise Failed(f"refused for another reason than {reason!r}: {e}")
+        else:
+            raise Failed(f"{self.name} could {method}")
+
     def knows(self, chat):
         return any(c["convo_id"] == chat and not c["history_only"] for c in self.call("list_conversations"))
+
+    def message(self, chat, text):
+        return next((m for m in self.call("get_messages", chat) if m["content"] == text), None)
+
+    def status(self, chat, text):
+        return self.message(chat, text)["status"]
 
     def texts(self, chat):
         return [m["content"] for m in self.call("get_messages", chat) if not m["from_self"]]
@@ -136,13 +172,13 @@ def direct(one, other):
     return chat
 
 
-def check_direct(ana, ben, lou):
+def check_direct(ana, ben, lou, noa):
     direct(ana, lou)
     direct(lou, ben)
     return "text goes both ways, whoever starts the chat"
 
 
-def check_typed(ana, ben, lou):
+def check_typed(ana, ben, lou, noa):
     sent = {"content_type": "image/webp", "payload_base64": base64.b64encode(bytes(range(256)) * 4).decode(), "fallback": "sent an image"}
     chat = direct(ana, ben)
     name = ana.call("send_typed_message", chat, "json:" + json.dumps(sent))
@@ -157,6 +193,194 @@ def check_typed(ana, ben, lou):
     shown = until("lou has nothing of it", 60, lambda: lou.texts(chat)[1:])
     ana.says(chat, "and text after it", lou)
     return f"arrives whole between two of ours. Logos' release shows {len(shown)} line for it: {shown[0][:60]!r}…"
+
+
+def check_status(ana, ben, lou, noa):
+    chat = direct(ana, ben)
+    ana.call("send_message", chat, "delivered?")
+    started = time.time()
+    # libchat confirms after 30 to 45 quiet seconds, when ben's timer runs out before ana's does.
+    until("ben's app didn't confirm the message", 300, lambda: ana.status(chat, "delivered?") == "delivered")
+    took = time.time() - started
+    if (to := ana.message(chat, "delivered?")["delivered_to"]) != [ben.address]:
+        raise Failed(f"delivered to {to}, not ben")
+    chat = direct(ana, lou)
+    ana.says(chat, "delivered?", lou)
+    time.sleep(40)
+    if (status := ana.status(chat, "delivered?")) != "sent":
+        raise Failed(f"lou said nothing yet, and the message is {status}")
+    lou.says(chat, "yes", ana)
+    until("lou's answer didn't confirm it", 20, lambda: ana.status(chat, "delivered?") == "delivered")
+    return f"delivered {took:.0f} s after it was sent, and to Logos' release once it writes back"
+
+
+def check_replies(ana, ben, lou, noa):
+    chat = direct(ana, ben)
+    for one, other in ((ana, ben), (ben, ana)):
+        target = one.message(chat, f"hello from {other.name}")["message_id"]
+        text = f"{one.name} answers"
+        name = one.call("send_reply", chat, text, target)
+        got = until(f"{other.name} didn't get the reply", 60, lambda: other.message(chat, text))
+        if (got["message_id"], got.get("in_reply_to")) != (name, target):
+            raise Failed(f"{other.name} got {got}")
+        one.call("set_reaction", chat, target, "\U0001F44D", "true")
+        shown = lambda who: [(r["emoji"], r["address"]) for r in who.message(chat, f"hello from {other.name}")["reactions"]]
+        until(f"{other.name} didn't get the reaction", 60, lambda: shown(other) == [("\U0001F44D", one.address)])
+        one.call("set_reaction", chat, target, "\U0001F44D", "false")
+        until(f"{other.name} still has the reaction", 60, lambda: shown(other) == [])
+    chat = direct(ana, lou)
+    target = ana.message(chat, "hello from lou")["message_id"]
+    ana.call("send_reply", chat, "ana answers", target)
+    reply = until("lou has nothing of the reply", 60, lambda: lou.texts(chat)[1:])
+    ana.call("set_reaction", chat, target, "\U0001F44D", "true")
+    reaction = until("lou has nothing of the reaction", 60, lambda: lou.texts(chat)[2:])
+    return f"both ways between two of ours. Logos' release shows {reply[0]!r} and {reaction[0]!r}"
+
+
+def check_group_run(ana, ben, noa, kim):
+    SOON = 420
+    names = lambda *people: "json:" + json.dumps([p.address for p in people])
+    chat = ana.call("create_group_conversation", "weekend", "")
+    ana.call("add_group_members", chat, names(ben, kim))
+    for guest in (ben, kim):
+        until(f"{guest.name} is not in the group", SOON, lambda: guest.knows(chat))
+
+    def agree(people, admins):
+        expected = {p.address: "admin" if p in admins else "member" for p in people}
+        for p in people:
+            until(f"{p.name} doesn't have the roster: {p.roster(chat)}", SOON, lambda: p.roster(chat) == expected)
+            if p.chat(chat)["own_role"] != expected[p.address]:
+                raise Failed(f"{p.name} is {p.chat(chat)['own_role']!r} to itself")
+
+    agree((ana, ben, kim), [ana])
+    time.sleep(5)
+    ana.says(chat, "hello both", ben, kim)
+    ben.refused("only an admin", "set_group_metadata", chat, "mine", "")
+    ana.call("set_member_role", chat, kim.address, "admin")
+    agree((ana, ben, kim), [ana, kim])
+
+    # Asked for right before the end: it waits in the store, and is made after the restart.
+    kim.call("set_group_metadata", chat, "sailing", "on Sunday")
+    kim.call("set_invite_policy", chat, "admins")
+    waiting = [c["change"] for c in kim.call("list_pending_group_changes", chat)]
+    if waiting != ["metadata", "invite_policy"]:
+        raise Failed(f"kim's changes wait as {waiting}")
+    kim.stop()
+    kim.start()
+    kim.online()
+    for p in (ana, ben, kim):
+        until(f"{p.name} doesn't have the new name and policy: {p.chat(chat)}", SOON, lambda: (c := p.chat(chat)) and (
+            c.get("name"), c.get("description"), c["invite_policy"]) == ("sailing", "on Sunday", "admins"))
+    until("kim's changes still wait", 30, lambda: not kim.call("list_pending_group_changes", chat))
+    ben.refused("only an admin", "add_group_members", chat, names(noa))
+    time.sleep(5)
+    kim.says(chat, "hello from kim", ana, ben)
+
+    ana.call("remove_group_members", chat, names(ben))
+    agree((ana, kim), [ana, kim])
+    until("ben doesn't know that he was removed", SOON, lambda: ben.call("get_conversation_status", chat) == "closed")
+    if ben.chat(chat)["left"] or ben.texts(chat) != ["hello both", "hello from kim"]:
+        raise Failed(f"ben has {ben.chat(chat)}")
+    ben.refused("you were removed", "send_message", chat, "hello?")
+    time.sleep(5)
+    ana.says(chat, "without ben", kim)
+
+    ana.call("leave_group", chat)
+    if not ana.chat(chat)["left"] or ana.call("get_conversation_status", chat) != "closed":
+        raise Failed(f"ana left, and has {ana.chat(chat)}")
+    ana.refused("you left", "send_message", chat, "one more")
+    agree((kim,), [kim])
+    kim.refused("remove yourself", "remove_group_members", chat, names(kim))
+
+    kim.call("add_group_members", chat, names(ana))
+    until("ana is not back", SOON, lambda: not ana.chat(chat)["left"])
+    agree((ana, kim), [kim])
+    time.sleep(5)
+    kim.says(chat, "welcome back", ana)
+    ana.says(chat, "thanks", kim)
+    if ana.texts(chat) != ["hello from kim", "welcome back"]:
+        raise Failed(f"ana has {ana.texts(chat)}")
+    if "without ben" in ben.texts(chat) or "welcome back" in ben.texts(chat):
+        raise Failed("ben reads what was sent after he was removed")
+    return "roles, a rename that waited through a restart, a policy that holds, a removal, and leaving and coming back"
+
+
+def check_identities(ana, ben, lou, noa):
+    second = ben.call("create_account", "Ben at work", "false")
+    temporary = ben.call("create_account", "", "true")
+    for account in (second, temporary):
+        chat = ana.call("create_conversation", account)
+        ana.call("send_message", chat, "for you?")
+        handle = f"{account}.{chat}"
+        until("the identity didn't get the text", 60, lambda: "for you?" in ben.texts(handle))
+        ben.call("send_message", handle, "for me")
+        until("ana didn't get the answer", 60, lambda: "for me" in ana.texts(chat))
+        if (sender := ana.message(chat, "for me")["sender"]) != account:
+            raise Failed(f"the answer came from {sender}")
+    chat = lou.call("create_conversation", second)
+    lou.call("send_message", chat, "work?")
+    until("the release didn't reach the identity", 60, lambda: "work?" in ben.texts(f"{second}.{chat}"))
+    within = ben.call("create_conversation", second)
+    ben.call("send_message", within, "note to self")
+    until("one identity didn't hear the other", 60, lambda: "note to self" in ben.texts(f"{second}.{within}"))
+    return "a second and a temporary one each talk as themselves, and to each other"
+
+
+def check_restart(ana, ben, lou, noa):
+    chats = {"direct": (direct(noa, ben), ben), "with the release": (direct(noa, lou), lou)}
+    chat = noa.call("create_group_conversation", "ours", "")
+    noa.call("add_group_members", chat, "json:" + json.dumps([ben.address]))
+    until("ben is not in the group", 240, lambda: ben.knows(chat))
+    time.sleep(5)
+    noa.says(chat, "hello group", ben)
+    ben.says(chat, "hello noa", noa)
+    chats["group"] = (chat, ben)
+    address = noa.address
+    noa.stop()
+    for chat, other in chats.values():
+        for n in range(3):
+            other.call("send_message", chat, f"missed {n}")
+    time.sleep(5)
+    started = time.time()
+    noa.start()
+    noa.online()
+    if noa.address != address:
+        raise Failed("noa came back as another account")
+    missed = [f"missed {n}" for n in range(3)]
+    for kind, (chat, other) in chats.items():
+        until(f"noa didn't get what was sent meanwhile: {kind}: {noa.texts(chat)}", 120, lambda: noa.texts(chat)[-3:] == missed)
+        if len(noa.texts(chat)) != 4:
+            raise Failed(f"{kind}: noa has {noa.texts(chat)}")
+    took = time.time() - started
+    for kind, (chat, other) in chats.items():
+        if not noa.knows(chat):
+            raise Failed(f"{kind} is history only")
+        noa.says(chat, "back again", other)
+        other.says(chat, "welcome back", noa)
+    return f"what was sent meanwhile was there {took:.0f} s after the start, and {', '.join(chats)} go on"
+
+
+def check_resend(ana, ben, lou, noa, boot):
+    chats = [(direct(ana, other), other) for other in (ben, lou)]
+    boot.stop()
+    time.sleep(3)
+    for chat, other in chats:
+        ana.call("send_message", chat, "anyone?")
+    for chat, other in chats:
+        until(f"the message to {other.name} didn't fail", 90, lambda: ana.status(chat, "anyone?") == "failed")
+    boot.start()
+    boot.serve()
+    until("ana is not online again", 120, lambda: ana.call("status")["delivery_state"] == "online")
+    time.sleep(10)
+    for chat, other in chats:
+        if ana.status(chat, "anyone?") == "failed":
+            ana.call("resend_message", chat, ana.message(chat, "anyone?")["message_id"])
+        until(f"{other.name} didn't get it", 90, lambda: "anyone?" in other.texts(chat))
+        other.says(chat, "here", ana)
+        until("it is not delivered", 30, lambda: ana.status(chat, "anyone?") == "delivered")
+        if other.texts(chat).count("anyone?") != 1:
+            raise Failed(f"{other.name} got it twice")
+    return "a message that failed without a network arrives once after resend_message"
 
 
 def group(maker, guest, name):
@@ -178,10 +402,18 @@ def group(maker, guest, name):
 CHECKS = {
     "direct": check_direct,
     "typed": check_typed,
-    "group-ours": lambda ana, ben, lou: group(ana, ben, "ours"),
-    "group-made-here": lambda ana, ben, lou: group(ana, lou, "made here"),
-    "group-made-there": lambda ana, ben, lou: group(lou, ben, "made there"),
+    "status": check_status,
+    "replies": check_replies,
+    "identities": check_identities,
+    "restart": check_restart,
+    "group-ours": lambda ana, ben, lou, noa: group(ana, ben, "ours"),
+    "group-run": check_group_run,
+    "group-made-here": lambda ana, ben, lou, noa: group(ana, lou, "made here"),
+    "group-made-there": lambda ana, ben, lou, noa: group(lou, ben, "made there"),
+    "resend": check_resend,
 }
+# Takes the network down, so it runs once the others are done.
+LAST = "resend"
 
 
 def main(names):
@@ -198,29 +430,35 @@ def main(names):
         common = {"logLevel": "ERROR", "clusterId": 198, "numShardsInCluster": 8, "discv5Discovery": False, "nat": "none"}
         config = lambda **more: json.dumps({"mode": "Core", "messagingOverrides": common | more})
         (root / "delivery.json").write_text(config(entryNodes=[node], storenode=node))
-        boot = Daemon(logosctl, root, "boot", "delivery_module", needed, {})
+        boot = Boot(logosctl, root, "boot", "delivery_module", needed, {})
         daemons.append(boot)
-        boot.call("createNode", config(nodekey=BOOT_KEY, store=True, **{"tcp-port": port}))
-        boot.call("start")
+        boot.config = config(nodekey=BOOT_KEY, store=True, **{"tcp-port": port})
+        boot.serve()
         env = {"LOGOS_CHAT_DELIVERY_CONFIG_PATH": f"{root}/delivery.json", "LOGOS_CHAT_CONTACT_REGISTRY_URL": registry()}
         people = []
-        for name, module in (("ana", OURS), ("ben", OURS), ("lou", THEIRS)):
+        for name, module in (("ana", OURS), ("ben", OURS), ("lou", THEIRS), ("noa", OURS), ("kim", OURS)):
             people.append(Person(logosctl, root, name, module, [*needed, chat[module]], env))
             daemons.append(people[-1])
             people[-1].online()
-        print("ana and ben run this fork, lou Logos' release 0.4.1", flush=True)
+        print("ana, ben, noa and kim run this fork, lou Logos' release 0.4.1", flush=True)
+        def report(name, check):
+            try:
+                found, works = check(), True
+            except Failed as e:
+                found, works = e, False
+            if works == (name in KNOWN):
+                bad.append(name)
+            says = ("WORKS NOW" if name in KNOWN else "ok") if works else ("known" if name in KNOWN else "FAIL")
+            print(f"{says:<6}{name}: {found}", flush=True)
+
         with concurrent.futures.ThreadPoolExecutor() as pool:
-            running = {pool.submit(CHECKS[name], *people): name for name in names}
+            *four, kim = people
+            with_whom = lambda name: (four[0], four[1], four[3], kim) if name == "group-run" else four
+            running = {pool.submit(CHECKS[name], *with_whom(name)): name for name in names if name != LAST}
             for done in concurrent.futures.as_completed(running):
-                name = running[done]
-                try:
-                    found, works = done.result(), True
-                except Failed as e:
-                    found, works = e, False
-                if works == (name in KNOWN):
-                    bad.append(name)
-                says = ("WORKS NOW" if name in KNOWN else "ok") if works else ("known" if name in KNOWN else "FAIL")
-                print(f"{says:<6}{name}: {found}", flush=True)
+                report(running[done], done.result)
+        if LAST in names:
+            report(LAST, lambda: CHECKS[LAST](*four, boot))
     finally:
         for daemon in daemons:
             subprocess.run([logosctl, "--config-dir", f"{daemon.home}/logos", "daemon", "stop"], env=daemon.env, capture_output=True)
