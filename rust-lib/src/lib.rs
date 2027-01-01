@@ -41,6 +41,7 @@
 mod accounts;
 mod actions;
 mod anonymity;
+mod catch_up;
 mod content;
 mod delivery;
 mod display_name;

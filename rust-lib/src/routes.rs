@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crossbeam_channel::Sender;
 use logos_generic_chat::InboundPayload;
 
+use crate::catch_up::Feed;
+use crate::delivery::{SOURCE_FETCH, SOURCE_HISTORY};
 use crate::delivery_module::MessageReceivedEvent;
 use crate::mix_parts::Joiner;
 use crate::privacy::Scope;
@@ -25,6 +27,8 @@ use crate::privacy::Scope;
 pub(crate) struct Inbox {
     /// The client's inbound channel.
     tx: Sender<InboundPayload>,
+    /// Where what was recovered goes, for the account's event consumer to date.
+    feeds: Sender<Feed>,
     /// What came for it. Per account, since one can fetch from Store what
     /// another already received live.
     arrived: Mutex<Arrived>,
@@ -36,39 +40,114 @@ struct Arrived {
     seen: SeenMessages,
     /// The payloads some of whose parts are still to come.
     joiner: Joiner,
+    /// The messages that wait for older ones to be fetched, while they do.
+    held: Option<Vec<MessageReceivedEvent>>,
+    /// How many payloads went into `tx`.
+    pushed: usize,
 }
 
 impl Inbox {
-    pub(crate) fn new(tx: Sender<InboundPayload>, scope: Scope) -> Arc<Self> {
+    pub(crate) fn new(
+        tx: Sender<InboundPayload>,
+        feeds: Sender<Feed>,
+        scope: Scope,
+    ) -> Arc<Self> {
         Arc::new(Self {
             tx,
+            feeds,
             arrived: Mutex::default(),
             scope,
         })
     }
 
-    /// Push a message's payload to the client's inbound channel, once per hash. One
-    /// that comes in parts is pushed with its last part.
+    /// Hand a message that arrives to the client. It waits while the account
+    /// [holds](Self::hold), and one that is not live goes by way of the feeds.
     fn take(&self, msg: &MessageReceivedEvent) {
         let _scope = self.scope.enter();
-        let mut arrived = self.arrived.lock().unwrap_or_else(|e| e.into_inner());
+        let mut arrived = self.lock();
+        if let Some(held) = &mut arrived.held {
+            held.push(msg.clone());
+            return;
+        }
+        if matches!(msg.source.as_str(), SOURCE_HISTORY | SOURCE_FETCH) {
+            // The receiver is the event consumer; see `push`.
+            let _ = self.feeds.send(Feed::Recovered(msg.clone()));
+            return;
+        }
+        self.push(&mut arrived, msg);
+    }
+
+    /// Push a message's payload to the client's inbound channel, once per hash. One
+    /// that comes in parts is pushed with its last part.
+    fn push(&self, arrived: &mut Arrived, msg: &MessageReceivedEvent) -> bool {
         if !arrived.seen.first_sighting(&msg.message_hash) {
             tracing::debug!(
                 "inbound: dropped a repeat of {} ({})",
                 msg.message_hash,
                 msg.source
             );
-            return;
+            return false;
         }
         let payload = arrived.joiner.take(InboundPayload {
             data: msg.payload.clone(),
             delivery_info: crate::delivery::delivery_info(&msg.message_hash),
         });
+        let Some(payload) = payload else {
+            return false;
+        };
         // The receiver is the client's worker; if it has gone away the client is being
         // dropped and its routes are about to go, so a failed send is benign.
-        if let Some(payload) = payload {
-            let _ = self.tx.send(payload);
+        let _ = self.tx.send(payload);
+        arrived.pushed += 1;
+        true
+    }
+
+    /// Push a recovered message past those that wait. Returns its place, for
+    /// [`Self::passed`], unless there is nothing for the client to read.
+    pub(crate) fn feed(&self, msg: &MessageReceivedEvent) -> Option<usize> {
+        let mut arrived = self.lock();
+        if !self.push(&mut arrived, msg) {
+            return None;
         }
+        // An empty payload means nothing to the client, which takes it once it has
+        // reported every event of the one before.
+        let _ = self.tx.send(InboundPayload {
+            data: Vec::new(),
+            delivery_info: None,
+        });
+        arrived.pushed += 1;
+        Some(arrived.pushed)
+    }
+
+    /// Whether the client has reported every event of the message [fed](Self::feed)
+    /// at `place`.
+    pub(crate) fn passed(&self, place: usize) -> bool {
+        let arrived = self.lock();
+        arrived.pushed - self.tx.len() >= place
+    }
+
+    /// Let what arrives wait from here on, until [`Self::release`] finds nothing.
+    pub(crate) fn hold(&self) {
+        self.lock().held.get_or_insert_default();
+    }
+
+    pub(crate) fn is_holding(&self) -> bool {
+        self.lock().held.is_some()
+    }
+
+    /// The messages that waited. `None` once there are none, and then no more wait.
+    pub(crate) fn release(&self) -> Option<Vec<MessageReceivedEvent>> {
+        let mut arrived = self.lock();
+        let held = arrived.held.as_mut()?;
+        if held.is_empty() {
+            arrived.held = None;
+            return None;
+        }
+        Some(std::mem::take(held))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Arrived> {
+        self.arrived.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -203,7 +282,7 @@ mod tests {
 
     fn inbox() -> (Arc<Inbox>, Receiver<InboundPayload>) {
         let (tx, rx) = crossbeam_channel::unbounded();
-        (Inbox::new(tx, Scope::Kept), rx)
+        (Inbox::new(tx, crossbeam_channel::unbounded().0, Scope::Kept), rx)
     }
 
     fn message(hash: &str, topic: &str) -> MessageReceivedEvent {

@@ -9,10 +9,11 @@
 //!   `messageError` for this module's sends are reported to the client that sent;
 //!   and the subscription requests the cores made before delivery_module's node
 //!   started are forwarded to it once the node has.
-//! * The event consumer ([`run_events`]) drains its client's `Event` stream and
+//! * The event consumer ([`Consumer`]) drains its client's `Event` stream and
 //!   records each observation in the account's display history, emitting the
-//!   matching plugin events. It lists a started conversation only once delivery_module has answered
-//!   every subscription sent before it.
+//!   matching plugin events. It lists a started conversation only once
+//!   delivery_module has answered every subscription sent before it. It also hands
+//!   the client what `catch_up` found, as it is the one that dates it.
 //!
 //! The delivery_module subscriptions are set up in `init` (before the node starts,
 //! so the events emitted during start aren't missed) and the resulting
@@ -35,13 +36,14 @@ use crate::actions::{
     record_members_changed, record_message_delivered, record_message_received, record_node_started,
     set_delivery_state,
 };
+use crate::catch_up::{Feed, Live};
 use crate::delivery::{delivery_info, Sent, Subscriber, Subscribes};
 use crate::delivery_module::MessageReceivedEvent;
-use crate::module::{with_node, with_node_mut, DeliveryStateKind};
+use crate::module::{now_ms, with_node, with_node_mut, DeliveryStateKind};
 use crate::persistence::ConversationKind;
 use crate::privacy::Scope;
 use crate::reports::Outcome;
-use crate::routes::Routes;
+use crate::routes::{Inbox, Routes};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -61,6 +63,8 @@ pub(crate) struct ReceiveEvents {
     pub(crate) messages: EventSubscription,
     pub(crate) fetched: Receiver<MessageReceivedEvent>,
     pub(crate) routes: Routes,
+    /// Where the bridge says whether the node hears.
+    pub(crate) live: Live,
 }
 
 pub(crate) fn spawn_bridge(
@@ -80,16 +84,24 @@ pub(crate) fn spawn_bridge(
         .expect("failed to spawn bridge thread")
 }
 
-pub(crate) fn spawn_events(
-    account: Arc<ChatAccount>,
-    events: Receiver<Event>,
-    subscribes: Subscribes,
-) -> JoinHandle<()> {
+/// What an account's event consumer runs on.
+pub(crate) struct Consumer {
+    pub(crate) account: Arc<ChatAccount>,
+    pub(crate) events: Receiver<Event>,
+    pub(crate) inbox: Arc<Inbox>,
+    pub(crate) subscribes: Subscribes,
+    /// Set when a conversation starts, for the catch-up.
+    pub(crate) has_new_address: Arc<AtomicBool>,
+}
+
+/// Starts the account's event consumer. `feeds` is what to hand to the client and
+/// date, from its catch-up and its routes.
+pub(crate) fn spawn_events(consumer: Consumer, feeds: Receiver<Feed>) -> JoinHandle<()> {
     thread::Builder::new()
         .name("rust-chat-events".into())
         .spawn(move || {
-            let _scope = account.scope().enter();
-            run_events(&account, events, subscribes)
+            let _scope = consumer.account.scope().enter();
+            consumer.run(feeds)
         })
         .expect("failed to spawn events thread")
 }
@@ -106,6 +118,7 @@ fn run_bridge(
         messages,
         fetched,
         routes,
+        live,
     } = receives;
     let mut node_started = Some(node_started);
     let mut propagated = Some(sends.propagated);
@@ -167,6 +180,11 @@ fn run_bridge(
         });
 
         forward_subscriptions(&subscribe_rx);
+        // After the subscriptions, which a catch-up waits for.
+        live.set(
+            with_node(|n| n.delivery_state.started),
+            with_node(|n| n.delivery_state.state == DeliveryStateKind::Online),
+        );
     }
 }
 
@@ -305,18 +323,38 @@ fn forward_subscriptions(subscribe_rx: &Receiver<(Subscriber, String)>) {
     }
 }
 
-/// Drain the client's event stream until the client is dropped (the sender
-/// disconnects and the iterator ends). Each event is recorded in the display
-/// history, which re-emits it to consumers over IPC.
-fn run_events(account: &ChatAccount, events: Receiver<Event>, subscribes: Subscribes) {
-    for event in events {
+impl Consumer {
+    /// Drain the client's event stream until the client is dropped (the sender
+    /// disconnects). Each event is recorded in the display history, which re-emits
+    /// it to consumers over IPC.
+    fn run(&self, mut feeds: Receiver<Feed>) {
+        loop {
+            crossbeam_channel::select! {
+                recv(self.events) -> event => match event {
+                    Ok(event) => self.record(event, None),
+                    Err(_) => return,
+                },
+                recv(feeds) -> feed => match feed {
+                    Ok(feed) => if self.take_feed(feed).is_break() {
+                        return;
+                    },
+                    Err(_) => feeds = crossbeam_channel::never(),
+                },
+            }
+        }
+    }
+
+    /// Records one event. `sent_ms` is when the message it is about was sent,
+    /// where that is not about now.
+    pub(crate) fn record(&self, event: Event, sent_ms: Option<u64>) {
         match event {
             Event::ConversationStarted { convo_id, class } => {
                 // The core subscribed the conversation's topic before reporting it.
                 // Listing it only once delivery_module has answered means a message
                 // sent after the join reaches this node.
-                subscribes.wait_answered();
-                record_conversation_started(account, &convo_id, kind_for_class(class));
+                self.subscribes.wait_answered();
+                record_conversation_started(&self.account, &convo_id, kind_for_class(class));
+                self.has_new_address.store(true, Ordering::SeqCst);
             }
             Event::MessageReceived {
                 convo_id,
@@ -327,28 +365,29 @@ fn run_events(account: &ChatAccount, events: Receiver<Event>, subscribes: Subscr
             } => {
                 // The client delivers only senders their account's log vouches for.
                 record_message_received(
-                    account,
+                    &self.account,
                     &convo_id,
                     &content,
                     &sender.account().to_string(),
                     &sender.signer().to_string(),
                     &message_id,
+                    sent_ms.unwrap_or_else(now_ms),
                 );
             }
             Event::ConversationMembersChanged { convo_id } => {
-                record_members_changed(account, &convo_id);
+                record_members_changed(&self.account, &convo_id);
             }
             Event::MessageDelivered {
                 convo_id,
                 message_id,
             } => {
-                record_message_delivered(account, &convo_id, &message_id);
+                record_message_delivered(&self.account, &convo_id, &message_id);
             }
             Event::ConversationStatusChanged { convo_id, status } => {
-                record_conversation_status_changed(account, &convo_id, status);
+                record_conversation_status_changed(&self.account, &convo_id, status);
             }
             Event::ConversationRejoined { convo_id } => {
-                record_conversation_rejoined(account, &convo_id);
+                record_conversation_rejoined(&self.account, &convo_id);
             }
             Event::InboundError { message } => {
                 tracing::warn!("inbound error: {message}");
@@ -429,7 +468,7 @@ mod tests {
         );
         let (tx, rx) = crossbeam_channel::unbounded();
         let routes = Routes::default();
-        let alice = Inbox::new(tx, Scope::Kept);
+        let alice = Inbox::new(tx, crossbeam_channel::unbounded().0, Scope::Kept);
         routes
             .join("/logos-chat/1/alice/proto", &alice, || Ok::<_, ()>(()))
             .unwrap();

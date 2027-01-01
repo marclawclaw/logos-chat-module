@@ -10,7 +10,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
 
@@ -21,8 +21,10 @@ use logos_account::{Account, AccountAddr};
 use rusqlite::Connection;
 
 use crate::actions::{self, CoreError, InitError};
+use crate::catch_up::{CatchUp, Feed, Live};
 use crate::delivery::{Node, SdkDelivery, SdkPublisher, Sent, Subscriber, Subscribes};
 use crate::delivery_module::MessageReceivedEvent;
+use crate::inbound::{self, Consumer};
 use crate::module::Client;
 use crate::persistence::{self, AppState};
 use crate::privacy::{Entered, Presence, Scope};
@@ -124,6 +126,8 @@ pub(crate) struct AccountState {
     /// Event consumer worker handle. Drains the client's `Receiver<Event>`; it
     /// exits once the client is dropped and the event sender disconnects.
     pub event_thread: Option<JoinHandle<()>>,
+    /// Asks Store for what was missed. Exits once the subscriptions are closed.
+    pub catch_up_thread: Option<JoinHandle<()>>,
     /// What the client publishes and subscribes through.
     pub publisher: SdkPublisher,
 }
@@ -232,8 +236,10 @@ impl ChatAccount {
         // event consumer then ends its loop and can be joined.
         drop(state.client);
         state.publisher.subscriber.subscribes.close();
-        if let Some(handle) = state.event_thread {
-            let _ = handle.join();
+        for thread in [state.event_thread, state.catch_up_thread] {
+            if let Some(Err(_)) = thread.map(JoinHandle::join) {
+                tracing::error!("a worker of an account panicked");
+            }
         }
         // Last, since the client's worker subscribed topics until it stopped.
         if topics == Topics::Unsubscribe {
@@ -276,6 +282,8 @@ pub(crate) struct Wiring {
     subscribe_tx: Sender<(Subscriber, String)>,
     accepted_tx: Sender<(String, Sent)>,
     fetched_tx: Sender<MessageReceivedEvent>,
+    /// Whether the node hears, which the bridge says.
+    pub live: Live,
 }
 
 /// The bridge's ends of [`Wiring`]'s channels.
@@ -310,6 +318,7 @@ impl Wiring {
                 subscribe_tx,
                 accepted_tx,
                 fetched_tx,
+                live: Live::default(),
             },
             BridgeEnds {
                 subscribe_rx,
@@ -321,8 +330,13 @@ impl Wiring {
 
     /// The transport of one account's client, and a handle on its outbound half.
     /// Its inbound channel is fed by the routes, its reports channel with what
-    /// becomes of each send of its own (via `Transport::delivery_reports`).
-    pub(crate) fn transport(&self, scope: Scope) -> (SdkDelivery, SdkPublisher) {
+    /// becomes of each send of its own (via `Transport::delivery_reports`). What
+    /// its event consumer has to hand to the client itself goes to `feeds`.
+    pub(crate) fn transport(
+        &self,
+        scope: Scope,
+        feeds: Sender<Feed>,
+    ) -> (SdkDelivery, SdkPublisher) {
         let (inbound_tx, inbound_rx) = crossbeam_channel::unbounded();
         let (reports_tx, reports_rx) = crossbeam_channel::unbounded();
         let publisher = SdkPublisher {
@@ -333,7 +347,7 @@ impl Wiring {
                 scope,
             },
             subscribe_tx: self.subscribe_tx.clone(),
-            inbox: Inbox::new(inbound_tx, scope),
+            inbox: Inbox::new(inbound_tx, feeds, scope),
             accepted_tx: self.accepted_tx.clone(),
             reports: Reports::new(reports_tx, scope),
             fetched_tx: self.fetched_tx.clone(),
@@ -357,11 +371,33 @@ pub(crate) fn start(
     chat_db: Connection,
 ) -> Result<Arc<ChatAccount>, InitError> {
     let _scope = home.scope().enter();
-    let (account, events, subscribes) = actions::open_account(wiring, home, chat_db)?;
+    let (feeds_tx, feeds_rx) = crossbeam_channel::unbounded();
+    let (account, events) = actions::open_account(wiring, home, chat_db, feeds_tx.clone())?;
     let account = Arc::new(account);
-    let event_thread = crate::inbound::spawn_events(account.clone(), events, subscribes);
+    let has_new_address = Arc::<AtomicBool>::default();
     // The state is there: nothing else holds the account yet to end it.
-    let _ = account.with_state(|state| state.event_thread = Some(event_thread));
+    let _ = account.with_state(|state| {
+        let inbox = state.publisher.inbox.clone();
+        let subscribes = state.publisher.subscriber.subscribes.clone();
+        let consumer = Consumer {
+            account: account.clone(),
+            events,
+            inbox: inbox.clone(),
+            subscribes: subscribes.clone(),
+            has_new_address: has_new_address.clone(),
+        };
+        state.event_thread = Some(inbound::spawn_events(consumer, feeds_rx));
+        let catch_up = CatchUp {
+            account: account.clone(),
+            node: wiring.node.clone(),
+            live: wiring.live.clone(),
+            subscribes,
+            inbox,
+            feeds: feeds_tx,
+            has_new_address,
+        };
+        state.catch_up_thread = Some(catch_up.spawn());
+    });
     Ok(account)
 }
 

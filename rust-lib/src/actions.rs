@@ -6,6 +6,7 @@
 //! the two can't deadlock. `lib.rs` invokes these from the `ChatModule` trait
 //! implementation.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,14 +20,14 @@ use account_log::{
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use components::{CachedAuth, HttpAuthClient};
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, Sender};
 use logos_account::{
     Account, AccountError, AccountProvider, AccountPublisher, AccountResolver, ChatRead, ChatWrite,
     Ed25519VerifyingKey, ProfileRead, ProfileWrite,
 };
 use logos_generic_chat::{
     ChatClientBuilder, ClientError, ContactRegistry, ConvoStatus, DebugData, Event, GroupMetadata,
-    Installation, PendingInstallation, RegistryPublishMode, SqliteStore, StorageConfig,
+    IdentityProvider, IdentityStore, Installation, PendingInstallation, RegistryPublishMode, SqliteStore, StorageConfig,
 };
 use message_store::Direction;
 
@@ -34,8 +35,9 @@ use crate::accounts::{
     self, db_key, AccountState, BridgeEnds, ChatAccount, ConvoHandle, Display, Home, Wiring,
 };
 use crate::anonymity::{self, Anonymity};
+use crate::catch_up::Feed;
 use crate::content::{self, Body, Typed};
-use crate::delivery::{delivery_outcome, DeliveryModuleNode, Subscribes};
+use crate::delivery::{delivery_outcome, DeliveryModuleNode};
 use crate::display_name::DisplayNameError;
 use crate::mix_parts;
 use crate::reports::{published_by, Published};
@@ -50,6 +52,13 @@ const DEFAULT_REGISTRY_URL: &str = "https://devnet.chat-kc.logos.co";
 /// Environment variable overriding [`DEFAULT_REGISTRY_URL`], read at `init`.
 const REGISTRY_URL_ENV: &str = "LOGOS_CHAT_CONTACT_REGISTRY_URL";
 
+/// libchat's database, beside `chat.db`.
+const IDENTITY_DB: &str = "identity.db";
+
+/// The name libchat gives the group that a DirectV2 conversation is to the one
+/// it invites.
+const DIRECT_GROUP_NAME: &str = "DM";
+
 /// Environment variable naming a JSON file whose object is passed to
 /// delivery_module's `createNode` as is, in place of the config built from
 /// `delivery_preset`. Read at `init`.
@@ -61,7 +70,7 @@ const AUTH_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
 use crate::module::{
     now_ms, short_label, with_node, with_node_mut, Client, DeliveryState, DeliveryStateKind,
-    ModuleState, NodeState, LIBCHAT_PERSISTENCE_ENABLED,
+    ModuleState, NodeState,
 };
 use crate::names::Names;
 use crate::persistence::{self, display_message, AppState, ChatSession, ConversationKind};
@@ -180,37 +189,35 @@ pub(crate) fn initialize(anonymity: Option<Anonymity>) -> Result<ModuleState, In
 }
 
 /// Build the client of the account at `home` and read back its conversations.
-/// Returns the account with what its event consumer runs on.
+/// Returns the account with its client's events, which its event consumer takes
+/// together with the other end of `feeds`.
 pub(crate) fn open_account(
     wiring: &Wiring,
     home: Home,
     chat_db: rusqlite::Connection,
-) -> Result<(ChatAccount, Receiver<Event>, Subscribes), InitError> {
-    // Storage backs libchat's identity and MLS/crypto state. Ephemeral by
-    // default (see `LIBCHAT_PERSISTENCE_ENABLED`): DirectV1 has no reload path yet, so an
-    // in-memory store is honest about conversations not surviving a restart. The
-    // SQLCipher path stays here, behind the switch, for when reload lands. A
-    // temporary account has no directory, so its store is in memory either way.
-    let storage = match home.dir() {
-        Some(dir) if LIBCHAT_PERSISTENCE_ENABLED => SqliteStore::new(StorageConfig::Encrypted {
-            path: dir.join("identity.db").display().to_string(),
+    feeds: Sender<Feed>,
+) -> Result<(ChatAccount, Receiver<Event>), InitError> {
+    // libchat's state: the installation's key, its key packages and what it holds
+    // of each conversation. A temporary account has no directory, so its store is
+    // in memory.
+    let mut storage = match home.dir() {
+        Some(dir) => SqliteStore::new(StorageConfig::Encrypted {
+            path: dir.join(IDENTITY_DB).display().to_string(),
             key: db_key(dir),
         })
-        .map_err(|e| InitError::Internal(format!("open store failed: {e}")))?,
-        _ => SqliteStore::in_memory(),
+        .map_err(|e| InitError::Internal(format!("open {IDENTITY_DB} failed: {e}")))?,
+        None => SqliteStore::in_memory(),
     };
 
-    // The account outlives a launch, kept in `chat.db`, but the installation does
-    // not (see `LIBCHAT_PERSISTENCE_ENABLED`): each launch publishes the account's
-    // log endorsing a new installation key, so a peer given only the account
-    // address resolves this installation and opens a DirectV1 conversation. The
-    // same server checks every other participant against their account's log.
+    // A peer given only the account address reads the account's log, which
+    // endorses this installation, and opens a conversation with it. The same
+    // server checks every other participant against their account's log.
     //
     // Each account has HTTP clients of its own, so no connection to the registry
     // carries the requests of two.
     let auth = HttpAuthClient::new(&wiring.registry_url);
-    let start = start_installation(&chat_db, auth.clone())?;
-    let (transport, publisher) = wiring.transport(home.scope());
+    let start = start_installation(&chat_db, &mut storage, auth.clone())?;
+    let (transport, publisher) = wiring.transport(home.scope(), feeds);
     // Submit over the registry's HTTP API, which acknowledges each bundle. The
     // delivery wire it offers instead is fire-and-forget, so a rejected bundle
     // would surface only as a peer failing to resolve us much later.
@@ -229,12 +236,17 @@ pub(crate) fn open_account(
     // A client that failed to build may have subscribed already.
     let (client, events) = built.inspect_err(|_| publisher.leave())?;
 
-    // The chat list and its messages outlive the client's in-memory state, so a
-    // conversation from a previous session reads back, kept for its history only
-    // unless the client still holds it.
     let state = read_back(&chat_db, &client).inspect_err(|_| publisher.leave())?;
 
-    let subscribes = publisher.subscriber.subscribes.clone();
+    // What was published since the account last listened is older than what
+    // arrives from here on, and is read first.
+    let listened = persistence::listened_until(&chat_db)
+        .map_err(|e| InitError::Internal(format!("read chat.db failed: {e}")))
+        .inspect_err(|_| publisher.leave())?;
+    if listened.is_some() {
+        publisher.inbox.hold();
+    }
+
     let address = start.account.addr();
     let account = ChatAccount::new(
         address,
@@ -243,6 +255,7 @@ pub(crate) fn open_account(
             client,
             account: start.account,
             event_thread: None,
+            catch_up_thread: None,
             publisher,
         }),
         Display {
@@ -251,26 +264,75 @@ pub(crate) fn open_account(
             own_name: start.name,
         },
     );
-    Ok((account, events, subscribes))
+    Ok((account, events))
 }
 
-/// The conversations `chat_db` keeps, each history-only unless `client` holds it.
+/// The conversations `chat_db` keeps, and those only `client` holds, from a
+/// launch that ended between the two. One that `client` can't go on with is
+/// history-only: it is from before libchat's state was kept, or its state does
+/// not load.
 fn read_back(chat_db: &rusqlite::Connection, client: &Client) -> Result<AppState, InitError> {
     let mut state = persistence::load_state(chat_db)
         .map_err(|e| InitError::Internal(format!("read chat.db failed: {e}")))?;
-    let live = client
+    for session in state.chats.values_mut() {
+        session.history_only = true;
+    }
+    let held = client
         .list_all_conversations()
         .map_err(|e| InitError::Internal(format!("list_all_conversations failed: {e}")))?;
-    for session in state.chats.values_mut() {
-        session.history_only = !live.contains(&session.chat_id);
-        if !session.history_only {
-            let protocol = client
-                .convo_type(&session.chat_id)
-                .map_err(|e| InitError::Internal(format!("reading {}: {e}", session.chat_id)))?;
-            session.protocol = Some(protocol.to_owned());
+    for convo_id in held {
+        if state.deleted.contains(&convo_id) {
+            continue;
         }
+        let protocol = match client.convo_type(&convo_id) {
+            Ok(protocol) => protocol.to_owned(),
+            Err(e) => {
+                tracing::error!("conversation {convo_id} did not load: {e}");
+                continue;
+            }
+        };
+        if let Some(session) = state.chats.get_mut(&convo_id) {
+            session.history_only = false;
+            session.protocol = Some(protocol);
+            continue;
+        }
+        let session = missing_session(client, &convo_id, protocol);
+        persistence::save_chat(chat_db, &session)
+            .map_err(|e| InitError::Internal(format!("write chat.db failed: {e}")))?;
+        state.chats.insert(convo_id, session);
     }
     Ok(state)
+}
+
+/// The session of a conversation that `client` holds and `chat.db` lacks.
+fn missing_session(client: &Client, convo_id: &str, protocol: String) -> ChatSession {
+    let meta = client.group_metadata(convo_id).ok();
+    let meta = meta.filter(|_| protocol.starts_with("Group"));
+    let members = client.members(convo_id).unwrap_or_default();
+    let own = client.addr();
+    let others: BTreeSet<String> = members
+        .iter()
+        .map(|member| member.account.to_string())
+        .filter(|address| *address != own)
+        .collect();
+    // To the one it invites, a DirectV2 conversation is a group under this name.
+    let is_direct = meta.as_ref().is_none_or(|m| m.name == DIRECT_GROUP_NAME) && others.len() == 1;
+    let meta = meta.filter(|_| !is_direct);
+    ChatSession {
+        chat_id: convo_id.to_owned(),
+        nickname: None,
+        kind: match is_direct {
+            true => ConversationKind::Direct,
+            false => ConversationKind::Group,
+        },
+        name: meta.as_ref().and_then(|m| non_empty(&m.name)),
+        description: meta.as_ref().and_then(|m| non_empty(&m.desc)),
+        protocol: Some(protocol),
+        peer: others.into_iter().next().filter(|_| is_direct),
+        messages: Vec::new(),
+        older_messages: 0,
+        history_only: false,
+    }
 }
 
 /// Listen to delivery_module and start the bridge on what it reports.
@@ -313,6 +375,7 @@ fn start_bridge(
         messages: messages_sub,
         fetched: ends.fetched_rx,
         routes: wiring.routes.clone(),
+        live: wiring.live.clone(),
     };
     Ok(crate::inbound::spawn_bridge(
         stop,
@@ -334,22 +397,29 @@ struct Start<P> {
     name: String,
 }
 
-/// Run as the account kept in `chat.db`, making and keeping one on the first
-/// launch, with a new installation that its log endorses in place of the
-/// earlier ones.
+/// Run as the account kept in `chat.db` and the installation kept in `store`,
+/// making and keeping whichever is not there yet. The account's log is published
+/// only when it doesn't endorse that installation alone: at the first launch, and
+/// for a profile from before installations were kept, whose every launch made one.
 ///
-/// An installation does not survive a restart. Its key alone could not be
-/// invited back into a group it was in, since the group still counts that key
-/// as a member. So each launch makes a new installation. The earlier ones are
-/// revoked because a new conversation adds every installation the log
-/// endorses, and fails when one has no key package left on the registry.
-/// Neither is needed once an installation survives a restart.
-fn start_installation<P>(chat_db: &rusqlite::Connection, provider: P) -> Result<Start<P>, InitError>
+/// The earlier installations are revoked because a new conversation adds every
+/// installation the log endorses, and fails when one has no key package left on
+/// the registry.
+///
+/// With an installation the log has already endorsed, a launch needs no registry.
+fn start_installation<P>(
+    chat_db: &rusqlite::Connection,
+    store: &mut impl IdentityStore,
+    provider: P,
+) -> Result<Start<P>, InitError>
 where
     P: AccountProvider + AccountPublisher + Clone,
 {
+    let failed = |what: &str, e: &dyn std::fmt::Display| {
+        InitError::Internal(format!("{what} failed: {e}"))
+    };
     let seed = persistence::account_seed(chat_db)
-        .map_err(|e| InitError::Internal(format!("read account from chat.db failed: {e}")))?;
+        .map_err(|e| failed("read account from chat.db", &e))?;
     let signing_key = match seed {
         Some(seed) => Ed25519SigningKey::from_seed(&seed),
         None => {
@@ -357,44 +427,86 @@ where
             // Kept before anything is published under it, so no published
             // account is lost to a failed write.
             persistence::save_account_seed(chat_db, &signing_key.seed())
-                .map_err(|e| InitError::Internal(format!("keep account in chat.db failed: {e}")))?;
+                .map_err(|e| failed("keep account in chat.db", &e))?;
             signing_key
         }
     };
     let mut account = Account::from_signing_key(signing_key, provider.clone());
     let addr = account.addr();
 
-    let mut resolver = AccountResolver::new(provider);
-    let (earlier, name) = match resolver.resolve(&addr) {
-        Ok(Some(log)) => (
-            chat_signer_entries(log.as_ref())
-                .map_err(|e| InitError::Internal(format!("read account log failed: {e}")))?,
-            log.display_name().unwrap_or_default().to_owned(),
-        ),
-        Ok(None) => (Vec::new(), String::new()),
-        Err(e) => return Err(InitError::Internal(format!("read account log failed: {e}"))),
-    };
+    let kept = Installation::load(store).map_err(|e| failed("read installation", &e))?;
+    let is_new = kept.is_none();
+    let installation =
+        kept.unwrap_or_else(|| PendingInstallation::generate().complete(addr.clone()));
+    if *installation.account() != addr {
+        return Err(InitError::Internal(format!(
+            "{IDENTITY_DB} belongs to another account than chat.db"
+        )));
+    }
 
-    let pending = PendingInstallation::generate();
-    let key = Ed25519VerifyingKey::from_canonical_slice(&pending.endorsement_request())
-        .map_err(|e| InitError::Internal(format!("read installation key failed: {e}")))?;
-    earlier
-        .iter()
-        .fold(account.update(), |update, &index| update.revoke(index))
-        .endorse_chat_signer(&key)
-        .publish()
-        .map_err(|e| InitError::Internal(format!("publish account failed: {e}")))?;
+    let mut resolver = AccountResolver::new(provider);
+    let log = match resolver.resolve(&addr) {
+        Ok(log) => log,
+        Err(e) if is_new => return Err(failed("read account log", &e)),
+        Err(e) => {
+            tracing::warn!("reading the account's log failed, going on without: {e}");
+            let name = persistence::account_name(chat_db)
+                .map_err(|e| failed("read account from chat.db", &e))?;
+            return Ok(Start {
+                account,
+                installation,
+                name,
+            });
+        }
+    };
+    let name = log.and_then(|log| log.display_name()).unwrap_or_default();
+    let name = name.to_owned();
+    persistence::save_account_name(chat_db, &name)
+        .map_err(|e| failed("write account to chat.db", &e))?;
+
+    let key = Ed25519VerifyingKey::from_canonical_slice(installation.signer_key().as_bytes())
+        .map_err(|e| failed("read installation key", &e))?;
+    let endorsed = log.map_or_else(Vec::new, |log| log.chat_signers());
+    if endorsed != std::slice::from_ref(&key) {
+        let others = match log {
+            Some(log) => signer_entries_except(log.as_ref(), &key)
+                .map_err(|e| failed("read account log", &e))?,
+            None => Vec::new(),
+        };
+        let mut update = account.update();
+        for index in others {
+            update = update.revoke(index);
+        }
+        if !endorsed.contains(&key) {
+            update = update.endorse_chat_signer(&key);
+        }
+        update.publish().map_err(|e| failed("publish account", &e))?;
+    }
+    if is_new {
+        // Once its endorsement is out: a kept one is taken for endorsed.
+        installation
+            .save(store)
+            .map_err(|e| failed("keep installation", &e))?;
+    }
     Ok(Start {
-        installation: pending.complete(addr),
+        installation,
         account,
         name,
     })
 }
 
-/// The indices of the entries in `log` that endorse its chat signers, which is
-/// what a revoke names.
-fn chat_signer_entries(log: &AccountLog) -> Result<Vec<u32>, AccountLogError> {
-    let signers: Vec<[u8; 32]> = log.chat_signers().iter().map(|k| k.to_bytes()).collect();
+/// The indices of the entries in `log` that endorse a chat signer other than
+/// `own`, which is what a revoke names.
+fn signer_entries_except(
+    log: &AccountLog,
+    own: &Ed25519VerifyingKey,
+) -> Result<Vec<u32>, AccountLogError> {
+    let signers: Vec<[u8; 32]> = log
+        .chat_signers()
+        .iter()
+        .filter(|key| *key != own)
+        .map(|key| key.to_bytes())
+        .collect();
     // Matched by key alone: only this module writes this account's log, and its
     // drafts never leave a key live twice, so each key names one entry.
     Ok(AccountLogDraft::from_log(log)?
@@ -807,7 +919,17 @@ pub(crate) fn publish_display_name(account: &ChatAccount, name: &str) -> Result<
             return Ok(false);
         }
         state.account.update().set_display_name(name).publish()?;
-        account.with_display_mut(|d| d.own_name = name.to_owned());
+        account.with_display_mut(|d| {
+            d.own_name = name.to_owned();
+            let saved = d
+                .chat_db
+                .as_ref()
+                .map(|db| persistence::save_account_name(db, name));
+            if let Some(Err(e)) = saved {
+                // Only a start without the registry reads it.
+                tracing::error!("keeping the account's name failed: {e}");
+            }
+        });
         tracing::info!("published a new display name");
         Ok(true)
     })?
@@ -1394,8 +1516,9 @@ pub(crate) fn record_conversation_started(
 
 /// Record an inbound message (the client's `MessageReceived` event) and surface
 /// it. `sender` is the sender's account address, `installation` the key of
-/// the installation it sent from, `message_id` libchat's id for the message. A
-/// body that isn't text is recorded apart. No-op for a locally-deleted conversation; an
+/// the installation it sent from, `message_id` libchat's id for the message,
+/// `sent_ms` when it was sent, or arrived where that isn't known. A body that
+/// isn't text is recorded apart. No-op for a locally-deleted conversation; an
 /// unknown conversation is created defensively (the preceding
 /// `ConversationStarted` normally creates it first). Called from the event
 /// consumer thread; takes only the display lock.
@@ -1406,6 +1529,7 @@ pub(crate) fn record_message_received(
     sender: &str,
     installation: &str,
     message_id: &str,
+    sent_ms: u64,
 ) {
     account.with_display_mut(|d| {
         if d.state.deleted.contains(convo_id) {
@@ -1416,7 +1540,7 @@ pub(crate) fn record_message_received(
             content.len(),
             short_label(sender)
         );
-        let ts = now_ms();
+        let ts = sent_ms;
         let mut chat_changed = !d.state.chats.contains_key(convo_id);
         let session = d
             .state
@@ -1719,12 +1843,13 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_keeps_the_account_and_replaces_its_installation() {
+    fn a_restart_keeps_the_account_and_its_installation() {
         let dir = tempfile::tempdir().unwrap();
         let chat_db = persistence::open(&dir.path().join("chat.db"), KEY).unwrap();
+        let mut store = SqliteStore::in_memory();
         let registry = Registry::default();
 
-        let mut first = start_installation(&chat_db, registry.clone()).unwrap();
+        let mut first = start_installation(&chat_db, &mut store, registry.clone()).unwrap();
         let addr = first.account.addr();
         first
             .account
@@ -1732,21 +1857,44 @@ mod tests {
             .set_display_name("Saro")
             .publish()
             .unwrap();
-        let (endorsed, revoked) = chat_signers(&registry, &addr);
-        assert_eq!((endorsed.len(), revoked.len()), (1, 0));
+        let log = registry.fetch(&addr).unwrap();
 
-        let second = start_installation(&chat_db, registry.clone()).unwrap();
+        let second = start_installation(&chat_db, &mut store, registry.clone()).unwrap();
 
         assert_eq!(second.account.addr(), addr);
-        assert_eq!(second.installation.account(), &addr);
         assert_eq!(second.name, "Saro");
+        let key = |start: &Start<Registry>| start.installation.signer_key().clone();
+        assert!(key(&second) == key(&first));
+        assert_eq!(registry.fetch(&addr).unwrap(), log, "nothing to publish");
+
+        // And without the registry, by what it was last told.
+        let offline = start_installation(&chat_db, &mut store, Unreachable).unwrap();
+        assert!(offline.installation.signer_key() == second.installation.signer_key());
+        assert_eq!(offline.name, "Saro");
+    }
+
+    /// A profile from before installations were kept: its log endorses the one of
+    /// the last launch, whose key is gone.
+    #[test]
+    fn an_installation_that_was_not_kept_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat_db = persistence::open(&dir.path().join("chat.db"), KEY).unwrap();
+        let registry = Registry::default();
+        let start = || {
+            let mut store = SqliteStore::in_memory();
+            start_installation(&chat_db, &mut store, registry.clone()).unwrap()
+        };
+
+        let addr = start().account.addr();
+        let (endorsed, _) = chat_signers(&registry, &addr);
+        start();
         let (now_endorsed, now_revoked) = chat_signers(&registry, &addr);
         assert_eq!(now_revoked, endorsed);
         assert_eq!(now_endorsed.len(), 1);
         assert_ne!(now_endorsed, endorsed);
 
         // The log now holds a revoke, and the next one still names the right entry.
-        start_installation(&chat_db, registry.clone()).unwrap();
+        start();
         let (last_endorsed, last_revoked) = chat_signers(&registry, &addr);
         assert_eq!(last_revoked, [endorsed, now_endorsed].concat());
         assert_eq!(last_endorsed.len(), 1);
@@ -1757,11 +1905,16 @@ mod tests {
     fn a_launch_that_cannot_publish_keeps_the_account_it_made() {
         let dir = tempfile::tempdir().unwrap();
         let chat_db = persistence::open(&dir.path().join("chat.db"), KEY).unwrap();
+        let mut store = SqliteStore::in_memory();
 
-        assert!(start_installation(&chat_db, Unreachable).is_err());
+        assert!(start_installation(&chat_db, &mut store, Unreachable).is_err());
         let seed = persistence::account_seed(&chat_db).unwrap().expect("kept");
+        assert!(
+            Installation::load(&store).unwrap().is_none(),
+            "one that no one endorsed"
+        );
 
-        let start = start_installation(&chat_db, Registry::default()).unwrap();
+        let start = start_installation(&chat_db, &mut store, Registry::default()).unwrap();
         let kept = AccountAddr::from(&Ed25519SigningKey::from_seed(&seed).verifying_key());
         assert_eq!(start.account.addr(), kept);
     }
@@ -1917,6 +2070,7 @@ mod tests {
             "raya-account",
             "raya-device",
             "m1",
+            1,
         );
 
         let peer = conversations(&saro)
@@ -1943,8 +2097,8 @@ mod tests {
         })
         .unwrap();
 
-        record_message_received(&saro, CONVO, b"look", "raya-account", "raya-device", "m1");
-        record_message_received(&saro, CONVO, &image, "raya-account", "raya-device", "m2");
+        record_message_received(&saro, CONVO, b"look", "raya-account", "raya-device", "m1", 1);
+        record_message_received(&saro, CONVO, &image, "raya-account", "raya-device", "m2", 2);
 
         let listed = conversations(&saro)
             .into_iter()

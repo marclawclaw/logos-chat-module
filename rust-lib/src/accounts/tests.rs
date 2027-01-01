@@ -5,10 +5,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{c_char, c_void, CStr};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tracing_subscriber::fmt::MakeWriter;
@@ -148,12 +150,80 @@ impl Registry {
     }
 }
 
-// ── A node ───────────────────────────────────────────────────────────────────
+// ── The network ──────────────────────────────────────────────────────────────
 
-/// Accepts what it is sent, unless it is `refusing`. Like delivery_module's, it reports nothing of it
-/// back, and no other node is there to hear it.
+/// The nodes of a test and the Store node they share, which outlive a restart.
+#[derive(Clone, Default)]
+struct Network {
+    stored: Arc<Mutex<Vec<MessageReceivedEvent>>>,
+    nodes: Arc<Mutex<Vec<(usize, Routes)>>>,
+    /// Whether the Store node answers.
+    store_is_down: Arc<AtomicBool>,
+}
+
+/// How many messages a page of the Store node holds.
+const STORE_PAGE: usize = 2;
+
+impl Network {
+    /// What `node` sends: kept, and heard by every other node that is up.
+    fn send(&self, node: usize, topic: &str, payload: Vec<u8>) -> String {
+        let sent_ms = crate::module::now_ms();
+        let message = {
+            let mut stored = self.stored.lock().unwrap();
+            let message = MessageReceivedEvent {
+                message_hash: format!("0x{:08x}", stored.len() + 1),
+                content_topic: topic.to_owned(),
+                payload,
+                source: "live".to_owned(),
+                timestamp: sent_ms as i64 * 1_000_000,
+            };
+            stored.push(message.clone());
+            message
+        };
+        let others: Vec<Routes> = {
+            let nodes = self.nodes.lock().unwrap();
+            let others = nodes.iter().filter(|(id, _)| *id != node);
+            others.map(|(_, routes)| routes.clone()).collect()
+        };
+        for routes in others {
+            routes.deliver(&message);
+        }
+        message.message_hash
+    }
+
+    /// A page of what was sent on the topics and in the range of `query`.
+    fn answer(&self, query: &Value) -> Value {
+        let topics = query["contentTopics"].as_array().unwrap();
+        let (start, end) = (&query["timeStart"], &query["timeEnd"]);
+        let (start, end) = (start.as_i64().unwrap(), end.as_i64().unwrap());
+        assert!(topics.len() <= 10 && end - start <= 24 * 3_600_000_000_000);
+        let after = query["paginationCursor"].as_str().unwrap_or_default();
+        let found: Vec<Value> = self
+            .stored
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| topics.contains(&json!(m.content_topic)))
+            .filter(|m| (start..end).contains(&m.timestamp) && *m.message_hash > *after)
+            .map(|m| {
+                json!({"messageHash": m.message_hash, "message": {
+                    "payload": STANDARD.encode(&m.payload),
+                    "contentTopic": m.content_topic,
+                    "timestamp": m.timestamp,
+                }})
+            })
+            .collect();
+        let page = &found[..found.len().min(STORE_PAGE)];
+        let more = found.len() > STORE_PAGE;
+        let cursor = more.then(|| page[STORE_PAGE - 1]["messageHash"].clone());
+        Value::String(json!({"messages": page, "paginationCursor": cursor}).to_string())
+    }
+}
+
+/// Like delivery_module's, it reports nothing of what it is sent back, and
+/// refuses it while `refusing`.
 #[derive(Debug)]
-struct LoneNode {
+struct TestNode {
     subscribed: Arc<Mutex<BTreeSet<String>>>,
     refusing: Arc<AtomicBool>,
     calls: Sender<(Call, Answer)>,
@@ -161,16 +231,18 @@ struct LoneNode {
 
 #[derive(Debug)]
 enum Call {
-    Send,
+    Send(String, Vec<u8>),
     RefusedSend,
+    StoreNodes,
+    StoreQuery(Value),
     Other,
 }
 
-impl Node for LoneNode {
-    fn send(&self, _: &str, _: &[u8], answer: Answer) {
+impl Node for TestNode {
+    fn send(&self, topic: &str, payload: &[u8], answer: Answer) {
         let call = match self.refusing.load(Ordering::SeqCst) {
             true => Call::RefusedSend,
-            false => Call::Send,
+            false => Call::Send(topic.to_owned(), payload.to_owned()),
         };
         let _ = self.calls.send((call, answer));
     }
@@ -184,41 +256,28 @@ impl Node for LoneNode {
         self.subscribed.lock().unwrap().remove(topic);
         let _ = self.calls.send((Call::Other, answer));
     }
+
+    fn info(&self, id: &str, answer: Answer) {
+        assert_eq!(id, "StoreNodes");
+        let _ = self.calls.send((Call::StoreNodes, answer));
+    }
+
+    fn store_query(&self, query: &str, _: &str, answer: Answer) {
+        let query = serde_json::from_str(query).unwrap();
+        let _ = self.calls.send((Call::StoreQuery(query), answer));
+    }
 }
 
 fn succeeded(value: Value) -> Result<Value, logos_rust_sdk::LogosError> {
     Ok(json!({ "success": true, "value": value, "error": null }))
 }
 
-/// The bridge's part and delivery_module's, until `stop`.
-fn carry(calls: Receiver<(Call, Answer)>, ends: BridgeEnds, stop: Arc<AtomicBool>) {
-    let mut sent = 0u32;
-    while !stop.load(Ordering::SeqCst) {
-        while let Ok((subscriber, topic)) = ends.subscribe_rx.try_recv() {
-            subscriber.send_if_needed(&topic);
-        }
-        while let Ok((hash, sent)) = ends.accepted_rx.try_recv() {
-            sent.settle(Ok(delivery_info(&hash)));
-        }
-        match calls.recv_timeout(Duration::from_millis(5)) {
-            Ok((Call::Other, answer)) => answer(succeeded(Value::Bool(true))),
-            Ok((Call::Send, answer)) => {
-                sent += 1;
-                answer(succeeded(Value::String(format!("0x{sent:08x}"))));
-            }
-            Ok((Call::RefusedSend, answer)) => {
-                answer(Ok(json!({ "success": false, "error": "no route" })));
-            }
-            Err(_) => {}
-        }
-    }
+fn refused(reason: &str) -> Result<Value, logos_rust_sdk::LogosError> {
+    Ok(json!({ "success": false, "error": reason }))
 }
 
-// ── The module ───────────────────────────────────────────────────────────────
-
-/// What `init` and `shutdown` do with the accounts, on an instance directory
-/// that outlives it.
-struct Running {
+/// One node on the network, with the bridge's part and delivery_module's.
+struct Link {
     wiring: Wiring,
     subscribed: Arc<Mutex<BTreeSet<String>>>,
     refusing: Arc<AtomicBool>,
@@ -226,27 +285,32 @@ struct Running {
     carrier: Option<JoinHandle<()>>,
 }
 
-impl Running {
-    fn start(dir: &Path, registry_url: &str) -> Self {
+impl Link {
+    fn new(dir: &Path, registry_url: &str, network: &Network) -> Self {
+        static NODES: AtomicUsize = AtomicUsize::new(0);
+        let id = NODES.fetch_add(1, Ordering::SeqCst);
         let (calls_tx, calls_rx) = crossbeam_channel::unbounded();
         let subscribed = Arc::new(Mutex::new(BTreeSet::new()));
         let refusing = Arc::new(AtomicBool::new(false));
-        let node = Arc::new(LoneNode {
+        let node = Arc::new(TestNode {
             subscribed: subscribed.clone(),
             refusing: refusing.clone(),
             calls: calls_tx,
         });
         let (wiring, ends) = Wiring::new(dir.to_owned(), registry_url.to_owned(), node);
+        let routes = wiring.routes.clone();
+        network.nodes.lock().unwrap().push((id, routes));
         let stop = Arc::new(AtomicBool::new(false));
         let carrier = thread::spawn({
-            let stop = stop.clone();
-            move || carry(calls_rx, ends, stop)
+            let (stop, network, live) = (stop.clone(), network.clone(), wiring.live.clone());
+            move || {
+                while !stop.load(Ordering::SeqCst) {
+                    carry(id, &network, &calls_rx, &ends);
+                    live.set(true, true);
+                }
+                network.nodes.lock().unwrap().retain(|(n, _)| *n != id);
+            }
         });
-
-        let home = Home::Primary(dir.to_owned());
-        let chat_db = home.open_chat_db().unwrap();
-        add(start(&wiring, home, chat_db).unwrap());
-        restore(&wiring);
         Self {
             wiring,
             subscribed,
@@ -257,11 +321,102 @@ impl Running {
     }
 }
 
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.carrier.take().unwrap().join();
+    }
+}
+
+fn carry(node: usize, network: &Network, calls: &Receiver<(Call, Answer)>, ends: &BridgeEnds) {
+    while let Ok((subscriber, topic)) = ends.subscribe_rx.try_recv() {
+        subscriber.send_if_needed(&topic);
+    }
+    while let Ok((hash, sent)) = ends.accepted_rx.try_recv() {
+        sent.settle(Ok(delivery_info(&hash)));
+    }
+    let Ok((call, answer)) = calls.recv_timeout(Duration::from_millis(5)) else {
+        return;
+    };
+    let is_down = network.store_is_down.load(Ordering::SeqCst);
+    answer(match call {
+        Call::Send(topic, payload) => succeeded(network.send(node, &topic, payload).into()),
+        Call::RefusedSend => refused("no route"),
+        Call::StoreNodes => succeeded(json!(r#"["/dns4/store/tcp/30303"]"#)),
+        Call::StoreQuery(_) if is_down => refused("dial failed"),
+        Call::StoreQuery(query) => succeeded(network.answer(&query)),
+        Call::Other => succeeded(Value::Bool(true)),
+    });
+}
+
+// ── The module ───────────────────────────────────────────────────────────────
+
+/// What `init` and `shutdown` do with the accounts, on an instance directory
+/// that outlives it.
+struct Running(Link);
+
+impl Running {
+    fn start(dir: &Path, link: Link) -> Self {
+        let home = Home::Primary(dir.to_owned());
+        let chat_db = home.open_chat_db().unwrap();
+        add(start(&link.wiring, home, chat_db).unwrap());
+        restore(&link.wiring);
+        Self(link)
+    }
+}
+
+impl std::ops::Deref for Running {
+    type Target = Link;
+    fn deref(&self) -> &Link {
+        &self.0
+    }
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
         end_all();
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = self.carrier.take().unwrap().join();
+    }
+}
+
+/// Somebody else, whose module runs while the one under test may not.
+struct Peer {
+    account: Arc<ChatAccount>,
+    _link: Link,
+    _dir: TempDir,
+}
+
+impl Peer {
+    fn address(&self) -> String {
+        self.account.address.to_string()
+    }
+
+    fn convo_id(&self) -> String {
+        wait_for("the peer's invite", || {
+            self.account
+                .with_display(|d| d.state.chats.keys().next().cloned())
+        })
+    }
+
+    fn send(&self, convo_id: &str, text: &str) {
+        self.account
+            .with_client(|client| client.send_message(convo_id, text.as_bytes()).map(drop))
+            .unwrap()
+            .unwrap();
+    }
+
+    /// The texts others wrote, as they came.
+    fn heard(&self, convo_id: &str) -> Vec<String> {
+        self.account.with_display(|d| {
+            let messages = &d.state.chats[convo_id].messages;
+            let theirs = messages.iter().filter(|m| !m.from_self);
+            theirs.map(|m| m.content.clone()).collect()
+        })
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        abandon(&self.account);
     }
 }
 
@@ -270,6 +425,7 @@ struct Instance {
     dir: TempDir,
     registry: Registry,
     registry_url: String,
+    network: Network,
     _turn: MutexGuard<'static, ()>,
 }
 
@@ -283,12 +439,26 @@ impl Instance {
             dir: tempfile::tempdir().unwrap(),
             registry_url: registry.serve(),
             registry,
+            network: Network::default(),
             _turn: turn,
         }
     }
 
     fn start(&self) -> Running {
-        Running::start(self.dir.path(), &self.registry_url)
+        let dir = self.dir.path();
+        Running::start(dir, Link::new(dir, &self.registry_url, &self.network))
+    }
+
+    fn peer(&self) -> Peer {
+        let dir = tempfile::tempdir().unwrap();
+        let link = Link::new(dir.path(), &self.registry_url, &self.network);
+        let home = Home::Primary(dir.path().to_owned());
+        let chat_db = home.open_chat_db().unwrap();
+        Peer {
+            account: start(&link.wiring, home, chat_db).unwrap(),
+            _link: link,
+            _dir: dir,
+        }
     }
 
     /// Every file and directory there is, by path.
@@ -634,8 +804,158 @@ fn a_kept_account_comes_back_and_a_temporary_one_does_not() {
     assert_eq!(list()[1].display_name, "Raya");
     let conversation = conversation_of(&raya).unwrap();
     assert_eq!(conversation.convo_id, rayas);
-    assert!(conversation.history_only);
+    assert!(!conversation.history_only);
     assert_eq!(messages(&rayas).len(), 2);
+    send(&rayas, "back again");
+}
+
+/// Writes to `peer` in a new direct conversation and hears back. Returns the
+/// conversation, whose handle is the peer's id for it too.
+fn meet(peer: &Peer) -> String {
+    let convo = create_conversation(&primary(), &peer.address()).unwrap();
+    assert_eq!(peer.convo_id(), convo);
+    send(&convo, "ahoy");
+    wait_for("ahoy", || (peer.heard(&convo) == ["ahoy"]).then_some(()));
+    peer.send(&convo, "hi there");
+    wait_for("hi there", || (heard(&convo).len() == 1).then_some(()));
+    convo
+}
+
+/// The texts others wrote, as `get_messages` lists them.
+fn heard(convo: &str) -> Vec<String> {
+    let theirs = messages(convo).into_iter().filter(|m| !m.from_self);
+    theirs.map(|m| m.content).collect()
+}
+
+#[test]
+fn a_restart_brings_what_was_sent_meanwhile_and_goes_on() {
+    let instance = Instance::new();
+    let raya = instance.peer();
+    let convo = {
+        let _running = instance.start();
+        meet(&raya)
+    };
+    let missed = ["one", "two", "three", "four", "five"];
+    for text in missed {
+        raya.send(&convo, text);
+    }
+    thread::sleep(Duration::from_millis(50));
+    let closed_until = crate::module::now_ms() as i64;
+
+    let _running = instance.start();
+    // Written once it runs, and still listed after what came before.
+    raya.send(&convo, "six");
+
+    wait_for("the missed messages", || {
+        (heard(&convo).len() == 7).then_some(())
+    });
+    assert_eq!(
+        heard(&convo),
+        ["hi there", "one", "two", "three", "four", "five", "six"]
+    );
+    for message in messages(&convo) {
+        let is_missed = missed.contains(&message.content.as_str());
+        assert!(!is_missed || message.timestamp_ms <= closed_until);
+    }
+    assert!(!list_conversations()[0].history_only);
+    send(&convo, "got them");
+    wait_for("the answer", || {
+        (raya.heard(&convo) == ["ahoy", "got them"]).then_some(())
+    });
+}
+
+#[test]
+fn a_conversation_started_meanwhile_is_there_with_its_messages() {
+    let instance = Instance::new();
+    let raya = instance.peer();
+    let saro = {
+        let _running = instance.start();
+        actions::get_address()
+    };
+    let convo = create_conversation(&raya.account, &saro).unwrap();
+    raya.send(&convo, "are you there?");
+    thread::sleep(Duration::from_millis(50));
+
+    let _running = instance.start();
+
+    wait_for("the message", || {
+        (heard(&convo) == ["are you there?"]).then_some(())
+    });
+    assert_eq!(list_conversations()[0].peer, Some(raya.address()));
+}
+
+#[test]
+fn what_store_did_not_answer_for_is_asked_for_at_the_next_start() {
+    let instance = Instance::new();
+    let raya = instance.peer();
+    let convo = {
+        let _running = instance.start();
+        meet(&raya)
+    };
+    raya.send(&convo, "one");
+    thread::sleep(Duration::from_millis(50));
+    instance.network.store_is_down.store(true, Ordering::SeqCst);
+    {
+        let _running = instance.start();
+        // No older message comes, so the live ones wait no longer.
+        raya.send(&convo, "two");
+        wait_for("the live message", || {
+            (heard(&convo) == ["hi there", "two"]).then_some(())
+        });
+    }
+    instance.network.store_is_down.store(false, Ordering::SeqCst);
+
+    let _running = instance.start();
+
+    wait_for("the missed message", || {
+        (heard(&convo) == ["hi there", "two", "one"]).then_some(())
+    });
+}
+
+/// One that the app ended before it was saved.
+#[test]
+fn a_conversation_missing_from_the_list_is_put_back() {
+    let instance = Instance::new();
+    let raya = instance.peer();
+    let (convo, deleted) = {
+        let _running = instance.start();
+        let convo = meet(&raya);
+        primary().with_display(|d| {
+            let chat_db = d.chat_db.as_ref().unwrap();
+            chat_db.execute("DELETE FROM chats", []).unwrap();
+        });
+        let deleted = create_conversation(&primary(), &raya.address()).unwrap();
+        delete_conversation(&deleted.clone().into()).unwrap();
+        (convo, deleted)
+    };
+
+    let _running = instance.start();
+
+    let conversations = list_conversations();
+    assert_eq!(conversations.len(), 1, "{deleted} stays deleted");
+    assert_eq!(conversations[0].convo_id, convo);
+    assert_eq!(conversations[0].kind, "direct");
+    assert_eq!(conversations[0].peer, Some(raya.address()));
+}
+
+#[test]
+fn a_kept_account_starts_without_the_registry() {
+    let instance = Instance::new();
+    let raya = instance.peer();
+    let convo = {
+        let _running = instance.start();
+        set_display_name(&primary(), "Saro").unwrap();
+        meet(&raya)
+    };
+    let address = raya.address();
+    drop(raya);
+
+    let link = Link::new(instance.dir.path(), "http://127.0.0.1:1", &instance.network);
+    let _running = Running::start(instance.dir.path(), link);
+
+    assert_eq!(list()[0].display_name, "Saro");
+    assert_eq!(list_conversations()[0].peer, Some(address));
+    send(&convo, "no one is there");
 }
 
 #[test]
@@ -643,6 +963,7 @@ fn a_temporary_account_leaves_no_file_and_no_line() {
     let instance = Instance::new();
     let running = instance.start();
     let before = instance.files();
+    let logged_before = logged().lock().unwrap().len();
     let saro = create(&running.wiring, "Saro", true).unwrap();
     let raya = create(&running.wiring, "Raya", true).unwrap();
 
@@ -676,7 +997,7 @@ fn a_temporary_account_leaves_no_file_and_no_line() {
 
     assert_eq!(instance.files(), before, "once they are gone");
     assert_eq!(addresses(), [actions::get_address()]);
-    let log = String::from_utf8_lossy(&logged().lock().unwrap()).into_owned();
+    let log = String::from_utf8_lossy(&logged().lock().unwrap()[logged_before..]).into_owned();
     assert!(log.contains("created group conversation"));
     let convo_id = ConvoHandle::from(saros).convo_id;
     for said in [&saro[..8], &raya[..8], &convo_id, "handle_payload failed"] {
@@ -777,6 +1098,8 @@ fn an_account_that_failed_to_start_is_tried_again() {
         let running = instance.start();
         create(&running.wiring, "Raya", false).unwrap()
     };
+    // Without an installation kept, it needs the registry.
+    fs::remove_file(instance.account_dir(&raya).join("identity.db")).unwrap();
     instance.registry.refuse(&raya);
     let running = instance.start();
     assert!(list()[1].error.is_some());

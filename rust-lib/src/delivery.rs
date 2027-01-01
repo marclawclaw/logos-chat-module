@@ -30,6 +30,14 @@ use crate::privacy::Scope;
 use crate::reports::{note_published, Outcome, Reports};
 use crate::routes::{Inbox, Routes};
 
+/// `MessageReceivedEvent::source` of a message delivery_module fetched from Store
+/// for a gap it noticed.
+pub(crate) const SOURCE_HISTORY: &str = "history";
+/// And of two this module makes up: a message it asked Store for, and one that an
+/// account of this module sent.
+pub(crate) const SOURCE_FETCH: &str = "fetch";
+pub(crate) const SOURCE_LOCAL: &str = "local";
+
 /// The single home for chat's content-topic scheme. Both the outbound topic
 /// ([`content_topic_for`]) and the inbound prefix filter (`inbound.rs`) derive
 /// from it, so the wire scheme lives in exactly one place.
@@ -73,6 +81,10 @@ pub(crate) trait Node: std::fmt::Debug + Send + Sync {
     fn send(&self, topic: &str, payload: &[u8], answer: Answer);
     fn subscribe(&self, topic: &str, answer: Answer);
     fn unsubscribe(&self, topic: &str, answer: Answer);
+    /// delivery_module's `getNodeInfo`.
+    fn info(&self, id: &str, answer: Answer);
+    /// Asks the Store node at the multiaddr `store_node`.
+    fn store_query(&self, query: &str, store_node: &str, answer: Answer);
 }
 
 /// delivery_module's node.
@@ -96,6 +108,21 @@ impl Node for DeliveryModuleNode {
         crate::modules()
             .delivery_module
             .unsubscribe_async(topic, answer);
+    }
+
+    fn info(&self, id: &str, answer: Answer) {
+        crate::modules()
+            .delivery_module
+            .get_node_info_async(id, answer);
+    }
+
+    fn store_query(&self, query: &str, store_node: &str, answer: Answer) {
+        crate::modules().delivery_module.store_query_async(
+            query,
+            store_node,
+            FETCH_TIMEOUT_MS,
+            answer,
+        );
     }
 }
 
@@ -251,7 +278,7 @@ impl SdkPublisher {
             message_hash: String::new(),
             content_topic: topic.to_owned(),
             payload,
-            source: "local".to_owned(),
+            source: SOURCE_LOCAL.to_owned(),
             timestamp: 0,
         };
         let payload = message.payload.clone();
@@ -410,6 +437,10 @@ impl Subscribes {
         self.update(|_| self.closed.store(true, Ordering::SeqCst));
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
     fn sent(&self) {
         self.update(|n| *n += 1);
     }
@@ -469,17 +500,19 @@ impl DeliveryService for SdkPublisher {
         let fetch = Fetch {
             query: store_query(delivery_msg_ids),
             fetched_tx: self.fetched_tx.clone(),
+            node: self.subscriber.node.clone(),
             scope: self.subscriber.scope,
         };
-        crate::modules()
-            .delivery_module
-            .get_node_info_async("StoreNodes", move |res| {
+        self.subscriber.node.info(
+            "StoreNodes",
+            Box::new(move |res| {
                 let _scope = fetch.scope.enter();
                 match delivery_outcome(res).and_then(|nodes| store_nodes(&nodes)) {
                     Ok(nodes) => fetch.ask(nodes),
                     Err(e) => tracing::warn!("fetch: delivery_module named no Store node: {e}"),
                 }
-            });
+            }),
+        );
         Ok(())
     }
 }
@@ -492,6 +525,7 @@ const FETCH_TIMEOUT_MS: i64 = 10_000;
 struct Fetch {
     query: Value,
     fetched_tx: Sender<MessageReceivedEvent>,
+    node: Arc<dyn Node>,
     /// The account's that is missing them.
     scope: Scope,
 }
@@ -500,16 +534,16 @@ impl Fetch {
     /// Asks the first of `nodes`, and the next once it fails. A page with a cursor
     /// sends the query for the next page to the same node.
     fn ask(mut self, mut nodes: VecDeque<String>) {
-        let Some(node) = nodes.front().cloned() else {
+        let Some(store_node) = nodes.front().cloned() else {
             tracing::warn!("fetch: no Store node answered");
             return;
         };
         let query = self.query.to_string();
-        crate::modules().delivery_module.store_query_async(
+        let node = self.node.clone();
+        node.store_query(
             &query,
-            &node,
-            FETCH_TIMEOUT_MS,
-            move |res| {
+            &store_node,
+            Box::new(move |res| {
                 let _scope = self.scope.enter();
                 match delivery_outcome(res).and_then(|page| store_page(&page)) {
                     Ok(page) => {
@@ -534,7 +568,7 @@ impl Fetch {
                         self.ask(nodes);
                     }
                 }
-            },
+            }),
         );
     }
 }
@@ -558,7 +592,7 @@ fn store_query(ids: &[DeliveryMsgId]) -> Value {
 }
 
 /// The multiaddrs delivery_module's `StoreNodes` node info lists, as JSON text.
-fn store_nodes(value: &Value) -> Result<VecDeque<String>, String> {
+pub(crate) fn store_nodes(value: &Value) -> Result<VecDeque<String>, String> {
     let text = value
         .as_str()
         .ok_or_else(|| format!("StoreNodes is not text: {value}"))?;
@@ -566,7 +600,7 @@ fn store_nodes(value: &Value) -> Result<VecDeque<String>, String> {
 }
 
 /// One page of a `storeQuery` answer, as JSON text.
-fn store_page(value: &Value) -> Result<StorePage, String> {
+pub(crate) fn store_page(value: &Value) -> Result<StorePage, String> {
     let text = value
         .as_str()
         .ok_or_else(|| format!("storeQuery's answer is not text: {value}"))?;
@@ -575,15 +609,15 @@ fn store_page(value: &Value) -> Result<StorePage, String> {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StorePage {
-    messages: Vec<StoredMessage>,
+pub(crate) struct StorePage {
+    pub(crate) messages: Vec<StoredMessage>,
     /// Set while more pages follow.
-    pagination_cursor: Option<String>,
+    pub(crate) pagination_cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StoredMessage {
+pub(crate) struct StoredMessage {
     message_hash: String,
     message: Option<StoredPayload>,
 }
@@ -600,7 +634,7 @@ struct StoredPayload {
 
 impl StoredMessage {
     /// The message as the bridge takes a received one.
-    fn received(self) -> Option<MessageReceivedEvent> {
+    pub(crate) fn received(self) -> Option<MessageReceivedEvent> {
         let Some(message) = self.message else {
             tracing::warn!(
                 "fetch: Store returned {} without its data",
@@ -616,7 +650,7 @@ impl StoredMessage {
             message_hash: self.message_hash,
             content_topic: message.content_topic,
             payload,
-            source: "fetch".to_owned(),
+            source: SOURCE_FETCH.to_owned(),
             timestamp: message.timestamp,
         })
     }

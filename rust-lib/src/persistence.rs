@@ -40,6 +40,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/003_drop_settings.sql"),
     include_str!("migrations/004_account.sql"),
     include_str!("migrations/005_typed_messages.sql"),
+    include_str!("migrations/006_listened.sql"),
 ];
 
 /// Why `chat.db` did not open.
@@ -353,6 +354,35 @@ pub(crate) fn account_seed(conn: &Connection) -> rusqlite::Result<Option<[u8; 32
 /// since the account it names would be lost.
 pub(crate) fn save_account_seed(conn: &Connection, seed: &[u8; 32]) -> rusqlite::Result<()> {
     conn.execute("INSERT INTO account (id, seed) VALUES (0, ?1)", [seed])?;
+    Ok(())
+}
+
+/// The name the account's log gave it when it was last read, empty for none.
+pub(crate) fn account_name(conn: &Connection) -> rusqlite::Result<String> {
+    conn.query_row("SELECT display_name FROM account", [], |row| row.get(0))
+}
+
+pub(crate) fn save_account_name(conn: &Connection, name: &str) -> rusqlite::Result<()> {
+    conn.execute("UPDATE account SET display_name = ?1", [name])?;
+    Ok(())
+}
+
+/// Until when the account heard everything published for it, in milliseconds
+/// since the Unix epoch. `None` before it ever listened.
+pub(crate) fn listened_until(conn: &Connection) -> rusqlite::Result<Option<u64>> {
+    conn.query_row("SELECT until_ms FROM listened", [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .optional()
+    .map(|until| until.and_then(|ms| u64::try_from(ms).ok()))
+}
+
+pub(crate) fn save_listened_until(conn: &Connection, until_ms: u64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO listened (id, until_ms) VALUES (0, ?1)
+         ON CONFLICT (id) DO UPDATE SET until_ms = excluded.until_ms",
+        [until_ms as i64],
+    )?;
     Ok(())
 }
 
