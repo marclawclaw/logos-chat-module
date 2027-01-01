@@ -64,12 +64,13 @@ impl Reaction {
             true => format!("Reacted with {emoji}"),
             false => format!("Took back the reaction {emoji}"),
         };
-        content::encode(&Typed {
+        let typed = Typed {
             content_type: CONTENT_TYPE.to_owned(),
             payload: serde_json::to_vec(&self.payload).map_err(|e| e.to_string())?,
             fallback: Some(fallback),
             in_reply_to: Some(self.message_id.clone()),
-        })
+        };
+        content::encode(&typed, None)
     }
 }
 

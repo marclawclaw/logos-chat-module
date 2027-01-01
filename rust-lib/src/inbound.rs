@@ -45,8 +45,12 @@ use crate::persistence::ConversationKind;
 use crate::privacy::Scope;
 use crate::reports::{Outcome, Reports};
 use crate::routes::{Inbox, Routes};
+use crate::timer;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How often an account looks for messages to let disappear.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// What the bridge hears about sends: the message hash delivery_module returned
 /// for each of this module's sends, with who to tell its outcome, and
@@ -328,8 +332,9 @@ fn forward_subscriptions(subscribe_rx: &Receiver<(Subscriber, String)>) {
 impl Consumer {
     /// Drain the client's event stream until the client is dropped (the sender
     /// disconnects). Each event is recorded in the display history, which re-emits
-    /// it to consumers over IPC.
+    /// it to consumers over IPC. In between, messages go whose time is up.
     fn run(&self, mut feeds: Receiver<Feed>) {
+        let clock = crossbeam_channel::tick(SWEEP_INTERVAL);
         loop {
             crossbeam_channel::select! {
                 recv(self.events) -> event => match event {
@@ -342,6 +347,7 @@ impl Consumer {
                     },
                     Err(_) => feeds = crossbeam_channel::never(),
                 },
+                recv(clock) -> _ => timer::sweep(&self.account),
             }
         }
     }

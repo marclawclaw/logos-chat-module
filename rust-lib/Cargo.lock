@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "account"
 version = "0.1.0"
-source = "git+https://github.com/marclawclaw/logos-chat.git?rev=d7961d05743412cb0ae036ceb9ecc488e4bdf354#d7961d05743412cb0ae036ceb9ecc488e4bdf354"
+source = "git+https://github.com/marclawclaw/logos-chat.git?rev=95d8705a751ec42dc6a0f114d293d7a0c6311143#95d8705a751ec42dc6a0f114d293d7a0c6311143"
 dependencies = [
  "account-log",
  "thiserror",
@@ -14,7 +14,7 @@ dependencies = [
 [[package]]
 name = "account-log"
 version = "0.1.0"
-source = "git+https://github.com/marclawclaw/logos-chat.git?rev=d7961d05743412cb0ae036ceb9ecc488e4bdf354#d7961d05743412cb0ae036ceb9ecc488e4bdf354"
+source = "git+https://github.com/marclawclaw/logos-chat.git?rev=95d8705a751ec42dc6a0f114d293d7a0c6311143#95d8705a751ec42dc6a0f114d293d7a0c6311143"
 dependencies = [
  "crypto",
  "hex",
@@ -1266,7 +1266,7 @@ dependencies = [
 [[package]]
 name = "chat-sqlite"
 version = "0.1.0"
-source = "git+https://github.com/marclawclaw/logos-chat.git?rev=d7961d05743412cb0ae036ceb9ecc488e4bdf354#d7961d05743412cb0ae036ceb9ecc488e4bdf354"
+source = "git+https://github.com/marclawclaw/logos-chat.git?rev=95d8705a751ec42dc6a0f114d293d7a0c6311143#95d8705a751ec42dc6a0f114d293d7a0c6311143"
 dependencies = [
  "libchat",
  "rusqlite",
@@ -1275,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "chat_module"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "account",
  "account-log",
@@ -1373,7 +1373,7 @@ dependencies = [
 [[package]]
 name = "components"
 version = "0.1.0"
-source = "git+https://github.com/marclawclaw/logos-chat.git?rev=d7961d05743412cb0ae036ceb9ecc488e4bdf354#d7961d05743412cb0ae036ceb9ecc488e4bdf354"
+source = "git+https://github.com/marclawclaw/logos-chat.git?rev=95d8705a751ec42dc6a0f114d293d7a0c6311143#95d8705a751ec42dc6a0f114d293d7a0c6311143"
 dependencies = [
  "account",
  "account-log",
@@ -1547,7 +1547,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 [[package]]
 name = "crypto"
 version = "0.1.0"
-source = "git+https://github.com/marclawclaw/logos-chat.git?rev=d7961d05743412cb0ae036ceb9ecc488e4bdf354#d7961d05743412cb0ae036ceb9ecc488e4bdf354"
+source = "git+https://github.com/marclawclaw/logos-chat.git?rev=95d8705a751ec42dc6a0f114d293d7a0c6311143#95d8705a751ec42dc6a0f114d293d7a0c6311143"
 dependencies = [
  "ed25519-dalek",
  "generic-array 1.4.1",
@@ -2959,7 +2959,7 @@ checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 [[package]]
 name = "libchat"
 version = "0.1.0"
-source = "git+https://github.com/marclawclaw/logos-chat.git?rev=d7961d05743412cb0ae036ceb9ecc488e4bdf354#d7961d05743412cb0ae036ceb9ecc488e4bdf354"
+source = "git+https://github.com/marclawclaw/logos-chat.git?rev=95d8705a751ec42dc6a0f114d293d7a0c6311143#95d8705a751ec42dc6a0f114d293d7a0c6311143"
 dependencies = [
  "alloy",
  "base64",
@@ -3299,7 +3299,7 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 [[package]]
 name = "logos-generic-chat"
 version = "0.1.0"
-source = "git+https://github.com/marclawclaw/logos-chat.git?rev=d7961d05743412cb0ae036ceb9ecc488e4bdf354#d7961d05743412cb0ae036ceb9ecc488e4bdf354"
+source = "git+https://github.com/marclawclaw/logos-chat.git?rev=95d8705a751ec42dc6a0f114d293d7a0c6311143#95d8705a751ec42dc6a0f114d293d7a0c6311143"
 dependencies = [
  "account",
  "chat-sqlite",
@@ -3365,7 +3365,7 @@ checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 [[package]]
 name = "message-store"
 version = "0.1.0"
-source = "git+https://github.com/marclawclaw/logos-chat.git?rev=d7961d05743412cb0ae036ceb9ecc488e4bdf354#d7961d05743412cb0ae036ceb9ecc488e4bdf354"
+source = "git+https://github.com/marclawclaw/logos-chat.git?rev=95d8705a751ec42dc6a0f114d293d7a0c6311143#95d8705a751ec42dc6a0f114d293d7a0c6311143"
 dependencies = [
  "rusqlite",
 ]
@@ -3373,7 +3373,7 @@ dependencies = [
 [[package]]
 name = "message-types"
 version = "0.1.0"
-source = "git+https://github.com/marclawclaw/logos-chat.git?rev=d7961d05743412cb0ae036ceb9ecc488e4bdf354#d7961d05743412cb0ae036ceb9ecc488e4bdf354"
+source = "git+https://github.com/marclawclaw/logos-chat.git?rev=95d8705a751ec42dc6a0f114d293d7a0c6311143#95d8705a751ec42dc6a0f114d293d7a0c6311143"
 dependencies = [
  "ciborium",
  "serde",
