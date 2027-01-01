@@ -8,8 +8,9 @@ Linux, Nix with flakes, and Python 3, and takes about two minutes. OURS names an
 import json, os, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "interop"))
-from run import LOGOSCTL, NEEDED, OURS, REPO, Failed, Person, built, direct, free_port, until
+from run import LOGOSCTL, NEEDED, OURS, REPO, Failed, Person, built, direct, free_port, registry, until
 
 
 class Member(Person):
@@ -22,7 +23,7 @@ class Member(Person):
         return self.call("status")
 
 
-def check(ana, ben, invitation):
+def check(ana, ben, invitation, server):
     network = {k: v for k, v in invitation.items() if k not in ("phi_chat_network", "name")}
     private, logos = {"private_network": network}, {"delivery_preset": "logos.dev"}
     ana.refused("no mix nodes", "init", "json:" + json.dumps(private | {"anonymity": "required"}))
@@ -39,7 +40,7 @@ def check(ana, ben, invitation):
     ana.refused("", "init", "json:" + json.dumps(logos))
     if ana.call("list_accounts"):
         raise Failed("the accounts of the private network are there on Logos' network")
-    ana.env |= {"LOGOS_CHAT_CONTACT_REGISTRY_URL": invitation["directory"]}
+    ana.env |= {"LOGOS_CHAT_CONTACT_REGISTRY_URL": registry(), "LOGOS_CHAT_DELIVERY_CONFIG_PATH": ""}
     ana.stop(), ana.start()
     ana.join(private), ana.state("online"), ana.call("shutdown")
     ana.join(logos)
@@ -57,9 +58,14 @@ def check(ana, ben, invitation):
     until("what was sent meanwhile didn't come", 60, lambda: "while you were away" in ana.texts(chat))
     ana.says(chat, "back again", ben)
     print("ok    coming back, the account, the chat and what was sent meanwhile are there", flush=True)
+
+    server.terminate()
+    server.wait()
+    ana.refused("", "create_account", "Late", "false")
     for log in ana.home.rglob("*.log"):
         if network["directory"].rsplit("/", 1)[1] in log.read_text(errors="replace"):
             raise Failed(f"the directory's secret is in {log}")
+    print("ok    the logs keep the directory's secret out, also when it can't be reached", flush=True)
 
 
 def main():
@@ -78,7 +84,7 @@ def main():
         nowhere = {"LOGOS_CHAT_DELIVERY_CONFIG_PATH": "/nowhere.json", "LOGOS_CHAT_CONTACT_REGISTRY_URL": "http://127.0.0.1:9"}
         for name in ("ana", "ben"):
             people.append(Member(logosctl, root, name, OURS, packages, nowhere))
-        check(*people, json.loads(file.read_text()))
+        check(*people, json.loads(file.read_text()), running)
     except Failed as e:
         print("FAIL ", e)
         return 1
