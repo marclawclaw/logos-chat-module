@@ -1,0 +1,24 @@
+[package]
+name        = "phi-community-server"
+version     = "0.1.0"
+edition     = "2024"
+license     = "MIT OR Apache-2.0"
+description = "Runs a chat network of its own: a message node, the contact directory and the invitation that members load."
+
+# Standalone crate. The empty table keeps cargo from adopting a workspace it
+# finds in a parent directory.
+[workspace]
+
+[dependencies]
+# The rules an account's log follows, at the rev rust-lib/Cargo.toml pins, so
+# that the directory takes exactly what the clients publish and accept.
+account-log = { git = "https://github.com/marclawclaw/logos-chat.git", package = "account-log", rev = "cf938d10451345b528ad142b92072b73a1b1fd39" }
+base64      = "0.22"
+# Both are in account-log's graph already, so declaring them builds nothing new.
+getrandom   = "0.2"
+libc        = "0.2"
+serde       = { version = "1", features = ["derive"] }
+serde_json  = "1"
+
+[dev-dependencies]
+tempfile = "3"

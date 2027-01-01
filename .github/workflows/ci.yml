@@ -86,6 +86,35 @@ jobs:
         working-directory: rust-lib
         run: nix develop "$GITHUB_WORKSPACE" --command cargo test --locked
 
+  # The server for a network of one's own, a crate apart from the module. Its
+  # tests with a real node need one in PATH, so they are left out here.
+  community:
+    name: Community server
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
+
+      - name: cargo fmt --check
+        working-directory: community
+        run: cargo fmt --check
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          workspaces: community
+
+      - name: cargo clippy
+        working-directory: community
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: cargo test
+        working-directory: community
+        run: cargo test --locked
+
   nix:
     name: nix (${{ matrix.os }})
     environment: ${{ github.ref == 'refs/heads/master' && 'public-cache' || '' }}

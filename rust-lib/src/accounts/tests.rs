@@ -760,12 +760,16 @@ fn a_failed_send_is_reported_to_the_account_that_sent_it() {
     assert!(!raised("message_failed", &saros));
 }
 
+fn logos() -> crate::network::Network {
+    crate::network::Network::Preset("logos.dev".into())
+}
+
 /// Leaves the anonymity level as other tests expect it.
 struct Reset;
 
 impl Drop for Reset {
     fn drop(&mut self) {
-        anonymity::ask(None);
+        anonymity::ask(None, &logos());
     }
 }
 
@@ -777,8 +781,8 @@ fn what_goes_out_in_parts_arrives_whole() {
     let raya = create(&running.wiring, "", true).unwrap();
     let _reset = Reset;
     *instance.network.peer_id.lock().unwrap() = PEER_ID.into();
-    anonymity::ask(Some(Anonymity::Required));
-    anonymity::node_runs_at(Some(Anonymity::Required), Some(PEER_ID.into())).unwrap();
+    anonymity::ask(Some(Anonymity::Required), &logos());
+    anonymity::node_runs_at(Some(Anonymity::Required), false, Some(PEER_ID.into())).unwrap();
 
     let (saros, rayas) = talk(&saro, &raya);
     let large = "x".repeat(3 * mix_parts::MAX_MESSAGE);
@@ -796,8 +800,8 @@ fn nothing_leaves_through_another_node_than_the_one_known_to_mix() {
     let _reset = Reset;
     let raya = instance.peer();
     *instance.network.peer_id.lock().unwrap() = PEER_ID.into();
-    anonymity::ask(Some(Anonymity::Required));
-    anonymity::node_runs_at(Some(Anonymity::Required), Some(PEER_ID.into())).unwrap();
+    anonymity::ask(Some(Anonymity::Required), &logos());
+    anonymity::node_runs_at(Some(Anonymity::Required), false, Some(PEER_ID.into())).unwrap();
     let convo = meet(&raya);
     let sent = instance.network.stored.lock().unwrap().len();
 

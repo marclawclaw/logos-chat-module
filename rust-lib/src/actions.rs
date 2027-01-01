@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -90,6 +90,7 @@ use crate::module::{
     ModuleState, NodeState,
 };
 use crate::names::Names;
+use crate::network::Network;
 use crate::persistence::{
     self, display_message, AppState, ChatSession, ConversationKind, Disappears, Kind,
     MessageStates, Revised, SendState, Waiting,
@@ -196,27 +197,30 @@ const TYPED_PAGE_BYTES: usize = 1_000_000;
 
 /// Start the primary account and the workers every account shares. The caller
 /// then restores the other accounts, once the state this returns is installed.
-/// `anonymity` is the level the caller asked for, taken before a client is
-/// built and can publish.
-pub(crate) fn initialize(anonymity: Option<Anonymity>) -> Result<ModuleState, InitError> {
-    anonymity::ask(anonymity);
+/// `network` and `anonymity` are what the caller asked for, taken before a
+/// client is built and can publish.
+pub(crate) fn initialize(
+    network: &Network,
+    anonymity: Option<Anonymity>,
+) -> Result<ModuleState, InitError> {
+    anonymity::ask(anonymity, network);
     // A host that never set a persistence base path still stamps a context, with
     // the path left empty, so emptiness is the "host not configured" signal.
     let persistence_path = crate::context()
         .map(|ctx| ctx.instance_persistence_path)
         .filter(|path| !path.is_empty())
+        .map(|path| network.dir(Path::new(&path)))
         .ok_or(InitError::NoPersistencePath)?;
     fs::create_dir_all(&persistence_path).map_err(|e| {
         InitError::Internal(format!("cannot create instance persistence path: {e}"))
     })?;
 
-    let registry_url = registry_url(env_override(REGISTRY_URL_ENV));
-    tracing::info!("contact registry: {registry_url}");
-    let (wiring, ends) = Wiring::new(
-        PathBuf::from(persistence_path),
-        registry_url,
-        Arc::new(DeliveryModuleNode),
-    );
+    let registry_url = registry_url(network, env_override(REGISTRY_URL_ENV));
+    match network.private() {
+        Some(_) => tracing::info!("contact registry: that of the private network"),
+        None => tracing::info!("contact registry: {registry_url}"),
+    }
+    let (wiring, ends) = Wiring::new(persistence_path, registry_url, Arc::new(DeliveryModuleNode));
 
     // Do the fallible *local* setup (store open, client build) before touching
     // delivery_module. The node's lifecycle is irreversible — createNode rejects
@@ -240,6 +244,7 @@ pub(crate) fn initialize(anonymity: Option<Anonymity>) -> Result<ModuleState, In
     let (name_reads, names_thread) = crate::names::spawn(HttpAuthClient::new(&wiring.registry_url));
     with_node_mut(|n| {
         n.delivery_state = DeliveryState::initialising();
+        n.private_network = network.id().to_owned();
         n.names = Names::new(name_reads);
     });
     accounts::add(primary);
@@ -614,9 +619,13 @@ fn env_override(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
-/// The contact registry to use: `override_url` when given, else the devnet one.
-fn registry_url(override_url: Option<String>) -> String {
-    override_url.unwrap_or_else(|| DEFAULT_REGISTRY_URL.to_owned())
+/// The contact registry to use: a private network's own, else `override_url`
+/// when given, else the devnet one.
+fn registry_url(network: &Network, override_url: Option<String>) -> String {
+    match network.private() {
+        Some(private) => private.directory().to_owned(),
+        None => override_url.unwrap_or_else(|| DEFAULT_REGISTRY_URL.to_owned()),
+    }
 }
 
 /// What `createNode` is called with.
@@ -632,17 +641,27 @@ struct NodeConfig {
 
 /// The `createNode` config.
 ///
-/// With `config_path`, the file's contents must parse as a JSON object and are
+/// A private network has its own. Else, with `config_path`, the file's contents must parse as a JSON object and are
 /// used verbatim; otherwise the config is the layered shape for `preset`, with
 /// the anonymity level `asked`, or the preset's own.
 ///
 /// # Errors
 /// When the file cannot be read, or does not hold a JSON object.
 fn delivery_config(
-    preset: &str,
+    network: &Network,
     asked: Option<Anonymity>,
     config_path: Option<&str>,
 ) -> Result<NodeConfig, String> {
+    let preset = match network {
+        Network::Preset(preset) => preset,
+        Network::Private(private) => {
+            return Ok(NodeConfig {
+                json: private.node_config().to_string(),
+                source: format!("private network {}", network.id()),
+                anonymity: Some(Anonymity::Off),
+            });
+        }
+    };
     let Some(path) = config_path else {
         // The layered app-developer shape from delivery_module's docs. Only
         // wrapper keys may sit at the top level: any bare key (a top-level
@@ -689,6 +708,8 @@ fn delivery_config(
 struct OwnNode {
     /// The config source (see [`NodeConfig`]) it was created from.
     source: String,
+    /// It is on a private network.
+    private: bool,
     /// The anonymity level it was created with.
     anonymity: Option<Anonymity>,
     /// Its peer id, which tells it from one created later. `None` when
@@ -725,16 +746,17 @@ fn own_node() -> MutexGuard<'static, Option<OwnNode>> {
 /// first consumer to bootstrap configures the node for every consumer after it;
 /// this module then joins that node and reports it as adopted. Drop these calls
 /// once the host bootstraps delivery_module and exposes it ready-to-use.
-pub(crate) fn start_delivery_bootstrap(preset: &str, asked: Option<Anonymity>) {
+pub(crate) fn start_delivery_bootstrap(network: &Network, asked: Option<Anonymity>) {
     // An init that retries the bootstrap can ask for another level than the
     // init that installed the state.
-    anonymity::ask(asked);
+    anonymity::ask(asked, network);
+    let private = network.private().is_some();
     let config_path = env_override(DELIVERY_CONFIG_PATH_ENV);
     let NodeConfig {
         json,
         source,
         anonymity,
-    } = match delivery_config(preset, asked, config_path.as_deref()) {
+    } = match delivery_config(network, asked, config_path.as_deref()) {
         Ok(config) => config,
         Err(e) => {
             tracing::error!("init: {e}");
@@ -751,12 +773,13 @@ pub(crate) fn start_delivery_bootstrap(preset: &str, asked: Option<Anonymity>) {
                 let peer_id = peer_id.ok();
                 *own_node() = Some(OwnNode {
                     source,
+                    private,
                     anonymity,
                     peer_id: peer_id.clone(),
                 });
-                start_node(anonymity, peer_id);
+                start_node(anonymity, private, peer_id);
             }),
-            Err(reason) => join_existing_node(source, reason),
+            Err(reason) => join_existing_node(source, private, reason),
         });
 }
 
@@ -777,17 +800,34 @@ fn with_peer_id(f: impl FnOnce(Result<String, String>) + Send + 'static) {
 /// `reason` when there is none. delivery_module refuses a second createNode
 /// before it reads the config, and answers getNodeInfo only while a node
 /// exists, so an answer means the refusal was for that node.
-fn join_existing_node(source: String, reason: String) {
+///
+/// Where a private network is involved, the node has to be the one created for
+/// it: another would carry one network's messages to the other's nodes.
+fn join_existing_node(source: String, private: bool, reason: String) {
     with_peer_id(move |peer_id| match peer_id {
         Ok(peer_id) => {
             // delivery_module does not tell a node's anonymity level, so it is
             // known of this module's own node only.
-            let own = own_node()
-                .as_ref()
-                .filter(|node| node.source == source)
-                .filter(|node| node.peer_id.as_ref() == Some(&peer_id))
-                .map(|node| node.anonymity);
+            let (own, on_private) = {
+                let node = own_node();
+                let node = node
+                    .as_ref()
+                    .filter(|node| node.peer_id.as_ref() == Some(&peer_id));
+                (
+                    node.filter(|node| node.source == source)
+                        .map(|node| node.anonymity),
+                    node.is_some_and(|node| node.private),
+                )
+            };
             let adopted = own.is_none();
+            if adopted && (private || on_private) {
+                set_delivery_error(
+                    "delivery_module runs a node for another network already, and changes only \
+                     once it restarts"
+                        .into(),
+                );
+                return;
+            }
             if adopted {
                 let _scope = Scope::Kept.enter();
                 tracing::warn!(
@@ -796,18 +836,19 @@ fn join_existing_node(source: String, reason: String) {
                 );
             }
             with_node_mut(|n| n.delivery_state.adopted = adopted);
-            start_node(own.flatten(), Some(peer_id));
+            start_node(own.flatten(), private, Some(peer_id));
         }
         Err(_) => set_delivery_error(format!("delivery_module.createNode failed: {reason}")),
     });
 }
 
 /// Bootstrap step 2 of 2: start the node, which runs at the anonymity level
-/// `anonymity` where that is known, and has `peer_id`. Its outcome arrives as `nodeStarted` (see
+/// `anonymity` where that is known, is on the caller's private network if
+/// `private`, and has `peer_id`. Its outcome arrives as `nodeStarted` (see
 /// `record_node_started`). A node that may send openly against the caller's
 /// setting is not joined at all.
-fn start_node(anonymity: Option<Anonymity>, peer_id: Option<String>) {
-    if let Err(e) = anonymity::node_runs_at(anonymity, peer_id) {
+fn start_node(anonymity: Option<Anonymity>, private: bool, peer_id: Option<String>) {
+    if let Err(e) = anonymity::node_runs_at(anonymity, private, peer_id) {
         set_delivery_error(format!(
             "{e}: the level is fixed when delivery_module creates its node, and changes only \
              once delivery_module restarts"
@@ -1790,6 +1831,7 @@ pub(crate) fn status() -> Status {
         detail: n.delivery_state.detail.clone(),
         delivery_adopted: n.delivery_state.adopted,
         anonymity: anonymity::status_str(anonymity::node()).to_owned(),
+        private_network: n.private_network.clone(),
     })
 }
 
@@ -2237,13 +2279,19 @@ mod tests {
 
     use account_log::{AccountAddr, SignedAccountLog};
 
+    use std::path::PathBuf;
+
     use super::*;
 
     const KEY: &str = "rust-chat-test";
 
+    fn preset(name: &str) -> Network {
+        Network::Preset(name.into())
+    }
+
     #[test]
     fn delivery_config_without_a_file_uses_the_preset() {
-        let node = delivery_config("logos.dev", None, None).unwrap();
+        let node = delivery_config(&preset("logos.dev"), None, None).unwrap();
         let config: serde_json::Value = serde_json::from_str(&node.json).unwrap();
         assert_eq!(config["mode"], "Core");
         assert_eq!(config["preset"], "logos.dev");
@@ -2265,7 +2313,7 @@ mod tests {
             (Anonymity::Preferred, "Preferred"),
             (Anonymity::Required, "Required"),
         ] {
-            let node = delivery_config("logos.test", Some(asked), None).unwrap();
+            let node = delivery_config(&preset("logos.test"), Some(asked), None).unwrap();
             assert_eq!(level_in(&node).as_deref(), Some(name));
             assert_eq!(node.anonymity, Some(asked));
         }
@@ -2274,11 +2322,11 @@ mod tests {
     #[test]
     fn delivery_config_without_a_level_keeps_the_networks_own() {
         for preset in ["logos.test", "logos.dev"] {
-            let node = delivery_config(preset, None, None).unwrap();
+            let node = delivery_config(&self::preset(preset), None, None).unwrap();
             assert_eq!(level_in(&node).as_deref(), Some("Preferred"));
             assert_eq!(node.anonymity, Some(Anonymity::Preferred));
         }
-        let node = delivery_config("status.prod", None, None).unwrap();
+        let node = delivery_config(&preset("status.prod"), None, None).unwrap();
         assert_eq!(level_in(&node), None);
         assert_eq!(node.anonymity, None);
     }
@@ -2300,7 +2348,11 @@ mod tests {
             (r#"{"messagingOverrides":{"mix":true}}"#, None),
         ] {
             std::fs::write(&path, file).unwrap();
-            let node = delivery_config("logos.test", Some(Anonymity::Required), path.to_str());
+            let node = delivery_config(
+                &preset("logos.test"),
+                Some(Anonymity::Required),
+                path.to_str(),
+            );
             assert_eq!(node.unwrap().anonymity, anonymity, "{file}");
         }
     }
@@ -2326,7 +2378,7 @@ mod tests {
         std::fs::write(&path, file).unwrap();
         let path = path.to_str().unwrap();
 
-        let node = delivery_config("logos.test", None, Some(path)).unwrap();
+        let node = delivery_config(&preset("logos.test"), None, Some(path)).unwrap();
         let config: serde_json::Value = serde_json::from_str(&node.json).unwrap();
         assert_eq!(
             config,
@@ -2345,18 +2397,38 @@ mod tests {
         std::fs::write(&array, "[1, 2]").unwrap();
 
         for path in [&missing, &invalid, &array] {
-            let err = delivery_config("logos.test", None, path.to_str()).unwrap_err();
+            let err = delivery_config(&preset("logos.test"), None, path.to_str()).unwrap_err();
             assert!(err.starts_with(DELIVERY_CONFIG_PATH_ENV), "{err}");
         }
     }
 
     #[test]
     fn registry_url_falls_back_to_devnet() {
-        assert_eq!(registry_url(None), DEFAULT_REGISTRY_URL);
+        let logos = preset("logos.dev");
+        assert_eq!(registry_url(&logos, None), DEFAULT_REGISTRY_URL);
         assert_eq!(
-            registry_url(Some("https://kc.example.org".into())),
+            registry_url(&logos, Some("https://kc.example.org".into())),
             "https://kc.example.org"
         );
+    }
+
+    #[test]
+    fn a_private_network_is_used_whatever_the_environment_names() {
+        let family = crate::network::tests::family();
+        let network = Network::from_config(None, Some(family.clone())).unwrap();
+        let elsewhere = Some("https://kc.example.org".into());
+        assert_eq!(registry_url(&network, elsewhere), family.directory);
+
+        let node = delivery_config(&network, None, Some("/elsewhere.json")).unwrap();
+        let config: serde_json::Value = serde_json::from_str(&node.json).unwrap();
+        assert_eq!(config.get("preset"), None);
+        let own = &config["messagingOverrides"];
+        assert_eq!(own["clusterId"], family.cluster_id);
+        assert_eq!(own["entryNodes"], serde_json::json!(family.entry_nodes));
+        assert_eq!(own["storenode"], family.store_node);
+        assert_eq!(own["discv5Discovery"], false);
+        assert_eq!(node.anonymity, Some(Anonymity::Off));
+        assert!(!node.source.contains("secret"));
     }
 
     /// One registry that every launch reads and publishes to.
