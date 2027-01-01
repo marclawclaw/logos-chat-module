@@ -19,7 +19,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use super::*;
 use crate::actions::{
     create_conversation, delete_conversation, get_messages, get_typed_messages, list_conversations,
-    send_message, send_typed_message, set_conversation_nickname, set_display_name,
+    resend_message, send_message, send_typed_message, set_conversation_nickname, set_display_name,
 };
 use crate::anonymity::{self, Anonymity};
 use crate::delivery::{delivery_info, Answer};
@@ -412,6 +412,11 @@ impl Peer {
             .with_client(|client| client.send_message(convo_id, text.as_bytes()).map(drop))
             .unwrap()
             .unwrap();
+    }
+
+    fn holds(&self, convo_id: &str) -> bool {
+        self.account
+            .with_display(|d| d.state.chats.contains_key(convo_id))
     }
 
     /// The texts others wrote, as they came.
@@ -867,37 +872,39 @@ fn heard(convo: &str) -> Vec<String> {
 fn a_restart_brings_what_was_sent_meanwhile_and_goes_on() {
     let instance = Instance::new();
     let raya = instance.peer();
-    let convo = {
+    let convos = {
         let _running = instance.start();
-        meet(&raya)
+        [meet(&raya), met_by(&raya)]
     };
     let missed = ["one", "two", "three", "four", "five"];
     for text in missed {
-        raya.send(&convo, text);
+        convos.iter().for_each(|convo| raya.send(convo, text));
     }
     thread::sleep(Duration::from_millis(50));
     let closed_until = crate::module::now_ms() as i64;
 
     let _running = instance.start();
     // Written once it runs, and still listed after what came before.
-    raya.send(&convo, "six");
+    convos.iter().for_each(|convo| raya.send(convo, "six"));
 
-    wait_for("the missed messages", || {
-        (heard(&convo).len() == 7).then_some(())
-    });
-    assert_eq!(
-        heard(&convo),
-        ["hi there", "one", "two", "three", "four", "five", "six"]
-    );
-    for message in messages(&convo) {
-        let is_missed = missed.contains(&message.content.as_str());
-        assert!(!is_missed || message.timestamp_ms <= closed_until);
+    assert!(list_conversations().iter().all(|c| !c.history_only));
+    for convo in &convos {
+        wait_for("the missed messages", || {
+            (heard(convo).len() == 7).then_some(())
+        });
+        assert_eq!(
+            heard(convo),
+            ["hi there", "one", "two", "three", "four", "five", "six"]
+        );
+        for message in messages(convo) {
+            let is_missed = missed.contains(&message.content.as_str());
+            assert!(!is_missed || message.timestamp_ms <= closed_until);
+        }
+        send(convo, "got them");
+        wait_for("the answer", || {
+            (raya.heard(convo) == ["ahoy", "got them"]).then_some(())
+        });
     }
-    assert!(!list_conversations()[0].history_only);
-    send(&convo, "got them");
-    wait_for("the answer", || {
-        (raya.heard(&convo) == ["ahoy", "got them"]).then_some(())
-    });
 }
 
 #[test]
@@ -924,9 +931,10 @@ fn a_conversation_started_meanwhile_is_there_with_its_messages() {
 fn what_store_did_not_answer_for_is_asked_for_at_the_next_start() {
     let instance = Instance::new();
     let raya = instance.peer();
+    // A DirectV2 conversation holds a message back while an earlier one is missing.
     let convo = {
         let _running = instance.start();
-        meet(&raya)
+        met_by(&raya)
     };
     raya.send(&convo, "one");
     thread::sleep(Duration::from_millis(50));
@@ -1234,4 +1242,124 @@ fn a_busy_account_holds_up_no_other_and_no_read() {
             assert_eq!(done_rx.recv_timeout(TIMEOUT), Ok((3, 2)));
         })
         .unwrap();
+}
+
+/// Somebody whose app is the released one: the conversation they open is a
+/// DirectV1, which every version reads.
+fn met_by(peer: &Peer) -> String {
+    let saro = actions::get_address();
+    let convo = peer
+        .account
+        .with_client(|client| client.create_direct_conversation(&saro))
+        .unwrap()
+        .unwrap();
+    peer.send(&convo, "hi there");
+    wait_for("hi there", || (heard(&convo).len() == 1).then_some(()));
+    send(&convo, "ahoy");
+    wait_for("ahoy", || peer.holds(&convo).then_some(()));
+    convo
+}
+
+/// The status of the message `text` that was sent to `convo`.
+fn status(convo: &str, text: &str) -> String {
+    let message = messages(convo).into_iter().find(|m| m.content == text);
+    message.unwrap().status
+}
+
+fn wait_for_status(convo: &str, text: &str, expected: &str) {
+    wait_for(&format!("{text} to be {expected}"), || {
+        (status(convo, text) == expected).then_some(())
+    });
+}
+
+fn statuses_raised(convo: &str, message_id: &str) -> Vec<String> {
+    let events = events().lock().unwrap();
+    let of_message = events.iter().filter(|(name, args)| {
+        name == "message_status_changed" && args[0] == convo && args[1] == message_id
+    });
+    of_message
+        .map(|(_, args)| args[2].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn id_of(convo: &str, text: &str) -> String {
+    let message = messages(convo).into_iter().find(|m| m.content == text);
+    message.unwrap().message_id.unwrap()
+}
+
+#[test]
+fn a_message_is_sent_and_then_delivered_once_the_peer_confirms_it() {
+    let instance = Instance::new();
+    let _running = instance.start();
+    let raya = instance.peer();
+    let protocol_of = |convo: &str| {
+        let mut conversations = list_conversations().into_iter();
+        conversations
+            .find(|c| c.convo_id == convo)
+            .unwrap()
+            .protocol
+    };
+    let (with_phi, with_released) = (meet(&raya), met_by(&raya));
+    assert_eq!(protocol_of(&with_phi).as_deref(), Some("DirectV2"));
+    // To the one it invites, a DirectV1 conversation is a GroupV1.
+    assert_eq!(protocol_of(&with_released).as_deref(), Some("GroupV1"));
+
+    for convo in [with_phi, with_released] {
+        send(&convo, "got this?");
+        let id = id_of(&convo, "got this?");
+        wait_for("got this?", || {
+            (raya.heard(&convo).len() == 2).then_some(())
+        });
+        wait_for_status(&convo, "got this?", "sent");
+
+        raya.send(&convo, "yes");
+
+        wait_for_status(&convo, "got this?", "delivered");
+        let messages = messages(&convo);
+        let message = messages.iter().find(|m| m.content == "got this?").unwrap();
+        assert!(message.delivered);
+        assert_eq!(message.delivered_to, [raya.address()]);
+        assert_eq!(statuses_raised(&convo, &id), ["sent", "delivered"]);
+        assert!(messages.iter().all(|m| m.from_self || m.status.is_empty()));
+    }
+}
+
+#[test]
+fn a_failed_message_sent_again_arrives_once() {
+    let instance = Instance::new();
+    let running = instance.start();
+    let raya = instance.peer();
+    for convo in [meet(&raya), met_by(&raya)] {
+        running.refusing.store(true, Ordering::SeqCst);
+        send(&convo, "again");
+        let id = id_of(&convo, "again");
+        wait_for_status(&convo, "again", "failed");
+        assert!(raised("message_failed", &convo));
+        let handle = || convo.clone().into();
+        // Still no way out.
+        resend_message(&handle(), &id).unwrap();
+        wait_for("the second failure", || {
+            (statuses_raised(&convo, &id) == ["failed", "sending", "failed"]).then_some(())
+        });
+
+        running.refusing.store(false, Ordering::SeqCst);
+        for _ in 0..2 {
+            resend_message(&handle(), &id).unwrap();
+            wait_for("the message to be out", || {
+                ["sent", "delivered"]
+                    .contains(&status(&convo, "again").as_str())
+                    .then_some(())
+            });
+        }
+
+        send(&convo, "after");
+        wait_for("after", || {
+            raya.heard(&convo)
+                .contains(&"after".to_owned())
+                .then_some(())
+        });
+        let heard = raya.heard(&convo);
+        assert_eq!(heard.iter().filter(|text| *text == "again").count(), 1);
+        assert!(resend_message(&handle(), "unknown").is_err());
+    }
 }

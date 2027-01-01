@@ -1,23 +1,25 @@
-//! What became of each payload this module published, on its way to libchat and
-//! to the caller.
+//! What became of each payload this module published, on its way to libchat.
 //!
-//! delivery_module answers for each message. libchat wants one answer for each
-//! payload, which can be several messages (see `mix_parts`), and the caller
-//! wants to know which of its chat messages was not sent.
+//! delivery_module answers for each message, and libchat wants one answer for
+//! each payload, which can be several messages (see `mix_parts`). libchat then
+//! says which chat message was sent or failed.
 //!
 //! What is published after a payload in parts waits until that payload is out.
 //! Mixed messages overtake each other, and a payload that large is an invite or
 //! a group change: a message that arrives before the invite to its conversation
 //! finds no one listening, and is lost.
+//!
+//! An invite to a direct conversation that failed is kept here to go out again,
+//! as libchat doesn't send one twice.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
-use logos_generic_chat::{DeliveryInfo, DeliveryReport, PublishReceipt};
+use logos_generic_chat::{AddressedEnvelope, DeliveryInfo, DeliveryReport, PublishReceipt};
 
 use crate::mix_parts;
 use crate::privacy::Scope;
@@ -26,14 +28,13 @@ use crate::privacy::Scope;
 /// under, where that is readable, or why it did not.
 pub(crate) type Outcome = Result<Option<DeliveryInfo>, String>;
 
-/// How many outcomes are kept for a chat message not named yet. It is named
-/// right after its send returns, so only the sends of that moment count.
-const UNNAMED_OUTCOMES: usize = 200;
-
 /// How long a payload in parts can hold back what follows it. delivery_module
 /// gives up on a message after 15 seconds, so this only matters when it never
 /// says what became of one.
 const LONGEST_HOLD: Duration = Duration::from_secs(30);
+
+/// How long after an invite failed it goes out again.
+const INVITE_AGAIN_AFTER: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub(crate) struct Reports {
@@ -41,25 +42,6 @@ pub(crate) struct Reports {
     tx: Sender<DeliveryReport>,
     state: Arc<Mutex<State>>,
     scope: Scope,
-}
-
-/// The payloads a send of the client handed over, which carry one chat message.
-pub(crate) struct Published {
-    pub(crate) reports: Reports,
-    pub(crate) receipts: Vec<PublishReceipt>,
-}
-
-impl Published {
-    /// Names that message, so the caller hears when one of the payloads fails, or
-    /// has failed already. After the message is recorded and reported sent, so the
-    /// caller hears of it first. `handle` is how callers name its conversation.
-    pub(crate) fn name(self, handle: &str, message_id: &str) {
-        let message = MessageRef {
-            handle: handle.to_owned(),
-            message_id: message_id.to_owned(),
-        };
-        self.reports.name(self.receipts, message);
-    }
 }
 
 #[derive(Debug, Default)]
@@ -70,11 +52,12 @@ struct State {
     split: HashMap<PublishReceipt, Split>,
     /// Payloads that wait for those, in the order they were published.
     held: VecDeque<Held>,
-    /// The chat message each unsettled payload carries.
-    messages: HashMap<PublishReceipt, MessageRef>,
-    /// Settled payloads no chat message was named for, oldest first, with the
-    /// reason of a failure.
-    unnamed: VecDeque<(PublishReceipt, Option<String>)>,
+    /// The invites that are under way.
+    invites: HashMap<PublishReceipt, AddressedEnvelope>,
+    /// Those that failed, with when.
+    failed_invites: Vec<(Instant, AddressedEnvelope)>,
+    /// The reason delivery_module gave for the last failure.
+    last_failure: String,
 }
 
 #[derive(Debug)]
@@ -98,14 +81,6 @@ impl fmt::Debug for Held {
             .field("payload", &self.payload)
             .finish_non_exhaustive()
     }
-}
-
-/// A chat message this installation sent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct MessageRef {
-    /// How callers name its conversation.
-    handle: String,
-    message_id: String,
 }
 
 impl State {
@@ -158,32 +133,6 @@ impl State {
         };
         Some((payload, outcome))
     }
-
-    /// The chat message to report as not sent, now that its payload has an
-    /// outcome.
-    fn unsent(&mut self, payload: &PublishReceipt, failure: Option<&String>) -> Option<MessageRef> {
-        let Some(message) = self.messages.remove(payload) else {
-            if self.unnamed.len() == UNNAMED_OUTCOMES {
-                self.unnamed.pop_front();
-            }
-            self.unnamed.push_back((payload.clone(), failure.cloned()));
-            return None;
-        };
-        failure.map(|_| message)
-    }
-
-    /// Names the chat message `payload` carries. Returns the reason when it has
-    /// already failed.
-    fn name(&mut self, payload: PublishReceipt, message: MessageRef) -> Option<String> {
-        let settled = self.unnamed.iter().position(|(r, _)| *r == payload);
-        match settled.and_then(|at| self.unnamed.remove(at)) {
-            Some((_, failure)) => failure,
-            None => {
-                self.messages.insert(payload, message);
-                None
-            }
-        }
-    }
 }
 
 impl Reports {
@@ -225,18 +174,20 @@ impl Reports {
         let _scope = self.scope.enter();
         let settled = self.with(|state| {
             let (payload, outcome) = state.settle(receipt, outcome)?;
-            let unsent = state.unsent(&payload, outcome.as_ref().err());
-            Some((payload, outcome, unsent))
+            let invite = state.invites.remove(&payload);
+            if let Err(reason) = &outcome {
+                state.last_failure.clone_from(reason);
+                let failed = invite.map(|invite| (Instant::now(), invite));
+                state.failed_invites.extend(failed);
+            }
+            Some((payload, outcome))
         });
         self.send_next();
-        let Some((receipt, outcome, unsent)) = settled else {
+        let Some((receipt, outcome)) = settled else {
             return;
         };
         if let Err(reason) = &outcome {
             tracing::warn!("delivery_module failed a send: {reason}");
-            if let Some(message) = unsent {
-                emit_failed(&message, reason);
-            }
         }
         // The receiver is the client's worker; if it has gone away the client is
         // being dropped, so a failed send is benign.
@@ -246,13 +197,34 @@ impl Reports {
         });
     }
 
-    /// Names the chat message that `payloads` carry.
-    fn name(&self, payloads: Vec<PublishReceipt>, message: MessageRef) {
-        for payload in payloads {
-            if let Some(reason) = self.with(|state| state.name(payload, message.clone())) {
-                emit_failed(&message, &reason);
-            }
+    /// The reason delivery_module gave for the last failure, which libchat does not
+    /// pass on with the message that failed.
+    pub(crate) fn last_failure(&self) -> String {
+        self.with(|state| state.last_failure.clone())
+    }
+
+    /// Keeps `envelope`, published under `receipt`, to go out again should it fail,
+    /// when the thread is [inviting].
+    pub(crate) fn keep_invite(&self, receipt: &PublishReceipt, envelope: &AddressedEnvelope) {
+        if INVITING.get() {
+            self.with(|state| state.invites.insert(receipt.clone(), envelope.clone()));
         }
+    }
+
+    /// Keeps an invite that could not be published at all, to go out again.
+    pub(crate) fn keep_failed_invite(&self, envelope: AddressedEnvelope) {
+        self.with(|state| state.failed_invites.push((Instant::now(), envelope)));
+    }
+
+    /// The invites to send again at `now`.
+    pub(crate) fn invites_due(&self, now: Instant) -> Vec<AddressedEnvelope> {
+        self.with(|state| {
+            let (due, later) = std::mem::take(&mut state.failed_invites)
+                .into_iter()
+                .partition(|(failed, _)| now.duration_since(*failed) >= INVITE_AGAIN_AFTER);
+            state.failed_invites = later;
+            due.into_iter().map(|(_, invite)| invite).collect()
+        })
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
@@ -260,30 +232,17 @@ impl Reports {
     }
 }
 
-fn emit_failed(message: &MessageRef, reason: &str) {
-    crate::emit_message_failed(&message.handle, &message.message_id, reason);
-}
-
 thread_local! {
-    /// The receipts of what this thread published inside [`published_by`].
-    static PUBLISHED: RefCell<Option<Vec<PublishReceipt>>> = const { RefCell::new(None) };
+    static INVITING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Runs `f`, and returns with its value the receipts of what it published on
-/// this thread, which libchat does not hand back.
-pub(crate) fn published_by<R>(f: impl FnOnce() -> R) -> (R, Vec<PublishReceipt>) {
-    PUBLISHED.set(Some(Vec::new()));
+/// Runs `f`, which has libchat invite someone on this thread: what it publishes
+/// goes out again until the network takes it.
+pub(crate) fn inviting<R>(f: impl FnOnce() -> R) -> R {
+    INVITING.set(true);
     let value = f();
-    (value, PUBLISHED.take().unwrap_or_default())
-}
-
-/// Notes a publish for [`published_by`].
-pub(crate) fn note_published(receipt: &PublishReceipt) {
-    PUBLISHED.with_borrow_mut(|published| {
-        if let Some(published) = published {
-            published.push(receipt.clone());
-        }
-    });
+    INVITING.set(false);
+    value
 }
 
 #[cfg(test)]
@@ -375,42 +334,31 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_payload_names_its_chat_message() {
-        let message = MessageRef {
-            handle: "c".into(),
-            message_id: "m".into(),
+    fn an_invite_that_failed_goes_out_again_until_it_is_sent() {
+        let (reports, _rx) = reports();
+        let envelope = AddressedEnvelope {
+            delivery_address: "raya".into(),
+            data: vec![7],
         };
-        let reason = "no route".to_owned();
+        let publish = |n: u8| {
+            reports.keep_invite(&receipt(n), &envelope);
+            reports.in_turn(receipt(n), vec![], || ());
+        };
+        let due = |after| {
+            let due = reports.invites_due(Instant::now() + after);
+            due.into_iter().map(|e| e.data).collect::<Vec<_>>()
+        };
 
-        let mut state = State::default();
-        assert_eq!(state.name(receipt(1), message.clone()), None);
-        assert_eq!(
-            state.unsent(&receipt(1), Some(&reason)),
-            Some(message.clone())
-        );
-        assert_eq!(state.name(receipt(2), message.clone()), None);
-        assert_eq!(state.unsent(&receipt(2), None), None);
+        inviting(|| publish(1));
+        publish(2);
+        reports.settle(receipt(1), Err("no route".into()));
+        reports.settle(receipt(2), Err("no route".into()));
+        assert_eq!(reports.last_failure(), "no route");
+        assert!(due(Duration::ZERO).is_empty());
+        assert_eq!(due(INVITE_AGAIN_AFTER), [[7]]);
 
-        // The outcome can come before the send that names the message returns.
-        assert_eq!(state.unsent(&receipt(3), Some(&reason)), None);
-        assert_eq!(state.unsent(&receipt(4), None), None);
-        assert_eq!(
-            state.name(receipt(3), message.clone()),
-            Some(reason.clone())
-        );
-        assert_eq!(state.name(receipt(4), message), None);
-        assert!(state.messages.is_empty());
-    }
-
-    #[test]
-    fn only_what_the_call_published_is_noted() {
-        note_published(&receipt(1));
-        let (value, receipts) = published_by(|| {
-            note_published(&receipt(2));
-            7
-        });
-        note_published(&receipt(3));
-        assert_eq!((value, receipts), (7, vec![receipt(2)]));
-        assert!(published_by(|| ()).1.is_empty());
+        inviting(|| publish(3));
+        reports.settle(receipt(3), Ok(None));
+        assert!(due(INVITE_AGAIN_AFTER).is_empty());
     }
 }

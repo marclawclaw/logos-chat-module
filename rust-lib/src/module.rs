@@ -9,9 +9,11 @@
 //! The locks, in the order a thread may take them:
 //! 1. the module lock ([`module`]), for the lifecycle: init, shutdown, and
 //!    starting or removing an account, network calls included;
-//! 2. an account's client lock, held across libchat work;
-//! 3. that account's display lock, which the read methods take alone;
-//! 4. the node lock ([`with_node`]) or the routes' (`routes`), each held for a
+//! 2. an account's sending lock, held from sending a message until it is
+//!    recorded;
+//! 3. that account's client lock, held across libchat work;
+//! 4. its display lock, which the read methods take alone;
+//! 5. the node lock ([`with_node`]) or the routes' (`routes`), each held for a
 //!    lookup or an update.
 //!
 //! A mutation locks the client (for the libchat call) then the display (to

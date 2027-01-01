@@ -79,8 +79,22 @@ module phi_chat_module {
     ; True once another member received this message, which this installation
     ; sent; false until then, and on received messages. In a group it turns
     ; true with the first member who received it, not the last, and it says
-    ; nothing of whether anyone read it. Only GroupV3 reports it.
+    ; nothing of whether anyone read it. A DirectV1 conversation learns it only
+    ; from the peer's next message (see create_conversation).
     delivered: bool
+    ; What is known of a message this installation sent: "sending" until the
+    ; network took it, "sent" once it did, "delivered" once delivered is true,
+    ; "failed" when delivery gave up on it, or when this module ended before it
+    ; learned what became of it. "sent" is not a failure to deliver: it says that
+    ; nobody has confirmed the message yet. A "failed" one can have arrived all
+    ; the same, and can still become "sent" or "delivered", since groups and
+    ; DirectV2 conversations also try again by themselves. Empty on received
+    ; messages.
+    status: tstr
+    ; The accounts known to have received the message, by address: the peer of a
+    ; direct conversation once status is "delivered". Empty for a group, where
+    ; the chat core doesn't say who it was.
+    delivered_to: [tstr]
   }
   type TypedContent {
     ; The media type of the payload, such as "image/webp". Not "text/plain":
@@ -113,6 +127,8 @@ module phi_chat_module {
     ? sender: tstr
     ? message_id: tstr
     delivered: bool
+    status: tstr
+    delivered_to: [tstr]
   }
   type Status {
     ; How many conversations the accounts here currently hold, together.
@@ -356,6 +372,16 @@ module phi_chat_module {
   ; --- conversations & messages ---
   ; Open a 1:1 conversation between the primary account and the peer at
   ; peer_address (their get_address).
+  ;
+  ; It is a DirectV2 conversation when the peer's account log says that its app
+  ; reads those, as every account of this module says of itself, and a DirectV1
+  ; one, which every chat app reads, otherwise. The peer's app confirms each
+  ; message of a DirectV2 conversation by itself, so its status becomes
+  ; "delivered". In a DirectV1 conversation a message stays "sent" until the peer
+  ; writes back.
+  ;
+  ; The invite is sent again every 30 seconds while this module runs, until the
+  ; network takes it.
   ; Sends the cryptographic invite; the first message follows via send_message.
   ; Returns the new conversation's id.
   method create_conversation(peer_address: tstr) -> result
@@ -425,6 +451,16 @@ module phi_chat_module {
   ; network only; create_conversation and add_group_members fail for the latter
   ; too.
   method send_message(convo_id: tstr, content: tstr) -> result
+  ; Send a message of this installation again, one whose status is "failed" or
+  ; "sent". The same bytes go out under the same id, so nobody sees it twice,
+  ; whether or not it arrived the first time. The status is "sending" again, and
+  ; message_status_changed reports what becomes of it. Fails, changing nothing,
+  ; for an unknown convo_id or message_id, for a message that is being sent or
+  ; was delivered, and for one that the others could no longer read: in a direct
+  ; DirectV1 conversation one that is not among the last 32 sent, and in a group
+  ; one from before its members or details changed. Such a message can only be
+  ; sent anew, and whoever did get the first sees it twice.
+  method resend_message(convo_id: tstr, message_id: tstr) -> result
   ; Like send_message, for content that isn't text. Returns the message's id. It
   ; is kept apart from the text: get_typed_messages reads it, and get_messages,
   ; message_count, last_activity_ms and preview leave it out. Raises no
@@ -470,11 +506,16 @@ module phi_chat_module {
   ; for an answer, so a message whose answer alone is lost is reported here and
   ; arrives all the same. message_id is the one message_sent carried, and reason
   ; is a human-readable text, such as that the mix network has too few nodes.
-  ; Delivery tries a message for up to 15 seconds first. In a direct
-  ; conversation the message is not tried again. A group tries again by itself
-  ; every minute, five times at most, so message_delivered can still follow. An
-  ; invite or a group change that delivery gave up on is only in the log.
+  ; Delivery tries a message for up to 15 seconds first. resend_message sends it
+  ; again. A group and a DirectV2 conversation also try again by themselves every
+  ; minute, five times at most, so message_status_changed can still report it
+  ; "sent" or "delivered". An invite to a group or a group change that delivery
+  ; gave up on is only in the log.
   event message_failed(convo_id: tstr, message_id: tstr, reason: tstr)
+  ; The status of a message this installation sent is now status, as in the
+  ; Message record. message_sent comes first, and a message that is not reported
+  ; here is "sending". message_failed and message_delivered come as well as this.
+  event message_status_changed(convo_id: tstr, message_id: tstr, status: tstr)
   ; A conversation was opened — by a call here, or by a peer's invite arriving.
   ; is_outgoing tells the two apart.
   ; kind: "direct" (1:1) or "group", matching the Conversation record's field.

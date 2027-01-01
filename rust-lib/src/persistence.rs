@@ -41,6 +41,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/004_account.sql"),
     include_str!("migrations/005_typed_messages.sql"),
     include_str!("migrations/006_listened.sql"),
+    include_str!("migrations/007_delivery_status.sql"),
 ];
 
 /// Why `chat.db` did not open.
@@ -336,6 +337,9 @@ pub(crate) fn delete_chat(conn: &mut Connection, chat_id: &str) -> rusqlite::Res
     let tx = conn.transaction()?;
     MessageStore::new(&tx).delete_chat(chat_id)?;
     tx.execute("DELETE FROM typed_messages WHERE chat_id = ?1", [chat_id])?;
+    // A chat is one conversation under the same id (`actions::chat_message`).
+    tx.execute("DELETE FROM unsent WHERE convo_id = ?1", [chat_id])?;
+    tx.execute("DELETE FROM deliveries WHERE convo_id = ?1", [chat_id])?;
     tx.execute("DELETE FROM chats WHERE chat_id = ?1", [chat_id])?;
     tx.execute(
         "INSERT OR IGNORE INTO deleted_chats (chat_id) VALUES (?1)",
@@ -386,19 +390,139 @@ pub(crate) fn save_listened_until(conn: &Connection, until_ms: u64) -> rusqlite:
     Ok(())
 }
 
-/// Mark the message `message_id` of `convo_id` delivered. `false` when no
-/// message has that id, or it was marked already.
-pub(crate) fn mark_delivered(
+/// What is known of the messages this installation sent to a conversation.
+#[derive(Debug, Default)]
+pub(crate) struct SendStates {
+    /// Whether each message that the network has not taken failed.
+    unsent: HashMap<String, bool>,
+    delivered_to: HashMap<String, Vec<String>>,
+}
+
+impl SendStates {
+    /// A sent message's `status`, as the contract words it.
+    pub(crate) fn status(&self, message_id: Option<&str>, delivered: bool) -> &'static str {
+        match message_id.and_then(|id| self.unsent.get(id)) {
+            _ if delivered => "delivered",
+            Some(true) => "failed",
+            Some(false) => "sending",
+            None => "sent",
+        }
+    }
+
+    pub(crate) fn delivered_to(&self, message_id: Option<&str>) -> Vec<String> {
+        let known = message_id.and_then(|id| self.delivered_to.get(id));
+        known.cloned().unwrap_or_default()
+    }
+}
+
+pub(crate) fn send_states(conn: &Connection, convo_id: &str) -> rusqlite::Result<SendStates> {
+    let unsent = conn
+        .prepare("SELECT message_id, failed FROM unsent WHERE convo_id = ?1")?
+        .query_map([convo_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut delivered_to: HashMap<String, Vec<String>> = HashMap::new();
+    let mut stmt =
+        conn.prepare("SELECT message_id, address FROM deliveries WHERE convo_id = ?1")?;
+    for row in stmt.query_map([convo_id], |row| Ok((row.get(0)?, row.get(1)?)))? {
+        let (message_id, address) = row?;
+        delivered_to.entry(message_id).or_default().push(address);
+    }
+    Ok(SendStates {
+        unsent,
+        delivered_to,
+    })
+}
+
+/// Note that the message `message_id` is on its way to the network.
+pub(crate) fn mark_sending(
+    conn: &Connection,
+    convo_id: &str,
+    message_id: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO unsent (convo_id, message_id, failed) VALUES (?1, ?2, 0)",
+        [convo_id, message_id],
+    )?;
+    Ok(())
+}
+
+/// Note that the network took a message. `false` for one that is not being sent.
+pub(crate) fn mark_sent(
     conn: &Connection,
     convo_id: &str,
     message_id: &str,
 ) -> rusqlite::Result<bool> {
-    let typed = conn.execute(
+    let marked = conn.execute(
+        "DELETE FROM unsent WHERE convo_id = ?1 AND message_id = ?2",
+        [convo_id, message_id],
+    )?;
+    Ok(marked > 0)
+}
+
+/// Note that delivery gave up on a message. `false` for one that is not being
+/// sent, or has failed already.
+pub(crate) fn mark_failed(
+    conn: &Connection,
+    convo_id: &str,
+    message_id: &str,
+) -> rusqlite::Result<bool> {
+    let marked = conn.execute(
+        "UPDATE unsent SET failed = 1 WHERE convo_id = ?1 AND message_id = ?2 AND failed = 0",
+        [convo_id, message_id],
+    )?;
+    Ok(marked > 0)
+}
+
+/// Gives up on the messages that were being sent when the module ended, which
+/// nothing will report any more.
+pub(crate) fn fail_interrupted_sends(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("UPDATE unsent SET failed = 1", [])?;
+    Ok(())
+}
+
+/// Mark the message `message_id` of `convo_id` delivered, to `address` where that
+/// is known. `false` when no message has that id, or all of it was known.
+pub(crate) fn mark_delivered(
+    conn: &mut Connection,
+    convo_id: &str,
+    message_id: &str,
+    address: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let tx = conn.transaction()?;
+    let typed = tx.execute(
         "UPDATE typed_messages SET delivered = 1
          WHERE convo_id = ?1 AND message_id = ?2 AND from_self = 1 AND delivered = 0",
         [convo_id, message_id],
     )?;
-    Ok(MessageStore::new(conn).mark_delivered(convo_id, message_id)? || typed > 0)
+    let text = MessageStore::new(&tx).mark_delivered(convo_id, message_id)?;
+    let was_new = text || typed > 0;
+    if was_new {
+        mark_sent(&tx, convo_id, message_id)?;
+        if let Some(address) = address {
+            tx.execute(
+                "INSERT OR IGNORE INTO deliveries (convo_id, message_id, address)
+                 VALUES (?1, ?2, ?3)",
+                [convo_id, message_id, address],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(was_new)
+}
+
+/// How many typed messages of `convo_id` that this installation sent have the
+/// id `message_id`.
+pub(crate) fn sent_typed(
+    conn: &Connection,
+    convo_id: &str,
+    message_id: &str,
+) -> rusqlite::Result<usize> {
+    conn.query_row(
+        "SELECT count(*) FROM typed_messages
+         WHERE convo_id = ?1 AND message_id = ?2 AND from_self = 1",
+        [convo_id, message_id],
+        |row| row.get(0),
+    )
 }
 
 /// A stored message as `get_messages` shows it, its sender named by account.
@@ -610,8 +734,8 @@ mod tests {
             record_typed(&mut conn, None, &sent).unwrap();
             record_typed(&mut conn, None, &message("direct", "two")).unwrap();
             record_typed(&mut conn, None, &message("other", "elsewhere")).unwrap();
-            assert!(mark_delivered(&conn, "direct", "m1").unwrap());
-            assert!(!mark_delivered(&conn, "direct", "m1").unwrap());
+            assert!(mark_delivered(&mut conn, "direct", "m1", Some("raya")).unwrap());
+            assert!(!mark_delivered(&mut conn, "direct", "m1", Some("raya")).unwrap());
         }
 
         let mut conn = open(&path, KEY).unwrap();
@@ -636,5 +760,33 @@ mod tests {
     fn conversation_kind_uses_contract_strings() {
         assert_eq!(ConversationKind::Direct.as_str(), "direct");
         assert_eq!(ConversationKind::Group.as_str(), "group");
+    }
+
+    #[test]
+    fn a_send_cut_off_by_the_end_reads_back_as_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.db");
+        let status = |conn: &Connection, id: &str| {
+            let states = send_states(conn, "convo-1").unwrap();
+            states.status(Some(id), false)
+        };
+        {
+            let conn = open(&path, KEY).unwrap();
+            for id in ["taken", "cut off"] {
+                mark_sending(&conn, "convo-1", id).unwrap();
+                assert_eq!(status(&conn, id), "sending");
+            }
+            assert!(mark_sent(&conn, "convo-1", "taken").unwrap());
+            assert!(!mark_sent(&conn, "convo-1", "a-commit").unwrap());
+        }
+
+        let conn = open(&path, KEY).unwrap();
+        fail_interrupted_sends(&conn).unwrap();
+
+        assert_eq!(status(&conn, "taken"), "sent");
+        assert_eq!(status(&conn, "cut off"), "failed");
+        // Its failure is no news, and the network may still turn out to have it.
+        assert!(!mark_failed(&conn, "convo-1", "cut off").unwrap());
+        assert!(mark_sent(&conn, "convo-1", "cut off").unwrap());
     }
 }

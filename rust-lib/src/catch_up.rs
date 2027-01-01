@@ -24,14 +24,13 @@ use serde_json::{json, Value};
 
 use crate::accounts::ChatAccount;
 use crate::delivery::{
-    content_topic_for, delivery_outcome, store_nodes, store_page, Answer, Node, StoredMessage,
-    Subscribes,
+    content_topic_for, delivery_outcome, store_nodes, store_page, Answer, SdkPublisher,
+    StoredMessage,
 };
 use crate::delivery_module::MessageReceivedEvent;
 use crate::inbound::Consumer;
 use crate::module::now_ms;
 use crate::persistence;
-use crate::routes::Inbox;
 
 /// How far before the time it listened until an account asks. Covers the senders'
 /// clocks, which date the messages, and the saves of that time.
@@ -147,11 +146,9 @@ fn sent_at(timestamp: i64) -> Option<u64> {
 /// Asks the Store nodes for what one account missed.
 pub(crate) struct CatchUp {
     pub(crate) account: Arc<ChatAccount>,
-    pub(crate) node: Arc<dyn Node>,
+    /// The account's, whose subscriptions are closed once it ends.
+    pub(crate) publisher: SdkPublisher,
     pub(crate) live: Live,
-    /// The account's: closed once it ends.
-    pub(crate) subscribes: Subscribes,
-    pub(crate) inbox: Arc<Inbox>,
     pub(crate) feeds: Sender<Feed>,
     /// Set by the event consumer: a conversation started, whose address is new.
     pub(crate) has_new_address: Arc<AtomicBool>,
@@ -185,23 +182,23 @@ impl CatchUp {
         let mut retry_at = None;
         let mut saved_at = Instant::now();
         let mut last_failure = String::new();
-        while !self.subscribes.is_closed() {
+        while !self.publisher.subscriber.subscribes.is_closed() {
             let live = self.live.get();
             let now = Instant::now();
             if live.began > caught_up_at && retry_at.is_none_or(|at| now >= at) {
                 if caught_up_at > 0 {
-                    self.inbox.hold();
+                    self.publisher.inbox.hold();
                 }
-                if self.inbox.is_holding() {
+                if self.publisher.inbox.is_holding() {
                     holding.set(Some(now + LONGEST_HOLD));
                 }
-                self.subscribes.wait_answered();
+                self.publisher.subscriber.subscribes.wait_answered();
                 match self.round(opened_ms, &holding, &mut asked) {
                     Ok(()) => {
                         (caught_up_at, retry_at) = (live.began, None);
                         saved_at = Instant::now();
                     }
-                    Err(_) if self.subscribes.is_closed() => return,
+                    Err(_) if self.publisher.subscriber.subscribes.is_closed() => return,
                     Err(e) => {
                         if e != last_failure {
                             tracing::warn!("catch-up: {e}; what came meanwhile is asked for later");
@@ -219,6 +216,9 @@ impl CatchUp {
             if live.online && live.began == caught_up_at && saved_at.elapsed() >= SAVE_EVERY {
                 self.save(now_ms());
                 saved_at = Instant::now();
+            }
+            if live.online {
+                self.publisher.invite_again();
             }
             thread::sleep(POLL_INTERVAL);
         }
@@ -351,12 +351,15 @@ impl CatchUp {
             };
             let page = self
                 .ask(holding, |answer| {
-                    self.node.store_query(&query, node, answer)
+                    self.publisher
+                        .subscriber
+                        .node
+                        .store_query(&query, node, answer)
                 })
                 .and_then(|page| store_page(&page));
             match page {
                 Ok(page) => return Ok(page),
-                Err(e) if self.subscribes.is_closed() => return Err(e),
+                Err(e) if self.publisher.subscriber.subscribes.is_closed() => return Err(e),
                 Err(e) => tracing::debug!("catch-up: Store node {node} failed: {e}"),
             }
             nodes.pop_front();
@@ -364,7 +367,9 @@ impl CatchUp {
     }
 
     fn store_nodes(&self, holding: &Cell<Option<Instant>>) -> Result<VecDeque<String>, String> {
-        let nodes = self.ask(holding, |answer| self.node.info("StoreNodes", answer))?;
+        let nodes = self.ask(holding, |answer| {
+            self.publisher.subscriber.node.info("StoreNodes", answer)
+        })?;
         store_nodes(&nodes)
     }
 
@@ -395,7 +400,7 @@ impl CatchUp {
                 Err(RecvTimeoutError::Disconnected) => return Err("no answer came".to_owned()),
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            if self.subscribes.is_closed() {
+            if self.publisher.subscriber.subscribes.is_closed() {
                 return Err("the account ended".to_owned());
             }
             if timeout.is_some_and(|timeout| began.elapsed() > timeout) {

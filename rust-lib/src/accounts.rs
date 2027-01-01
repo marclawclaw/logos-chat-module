@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
 
 use account_log::Ed25519SigningKey;
@@ -123,6 +123,8 @@ pub(crate) struct AccountState {
     pub client: Client,
     /// The account's key, which `set_display_name` publishes under.
     pub account: Account<HttpAuthClient>,
+    /// The account logs, for reading a peer's.
+    pub registry: HttpAuthClient,
     /// Event consumer worker handle. Drains the client's `Receiver<Event>`; it
     /// exits once the client is dropped and the event sender disconnects.
     pub event_thread: Option<JoinHandle<()>>,
@@ -155,6 +157,8 @@ pub(crate) struct ChatAccount {
     /// `None` once the account ended.
     state: Mutex<Option<AccountState>>,
     display: Mutex<Display>,
+    /// Held from sending a message until it is recorded.
+    sending: Mutex<()>,
     /// Held by a temporary account.
     _presence: Option<Presence>,
 }
@@ -172,6 +176,7 @@ impl ChatAccount {
             home,
             state: Mutex::new(state),
             display: Mutex::new(display),
+            sending: Mutex::new(()),
         }
     }
 
@@ -208,6 +213,13 @@ impl ChatAccount {
             .lock()
             .map_err(|_| CoreError::Internal("account lock poisoned".into()))?;
         state.as_mut().map(f).ok_or(CoreError::NotInit)
+    }
+
+    /// Waits for the message another thread is sending to be recorded, and has the
+    /// next one wait for the guard. What becomes of a message can be known before
+    /// that, and is recorded after it. Taken before the account's other locks.
+    pub(crate) fn lock_sends(&self) -> MutexGuard<'_, ()> {
+        self.sending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Read the display state. `panic = "abort"` makes lock poisoning
@@ -377,25 +389,23 @@ pub(crate) fn start(
     let has_new_address = Arc::<AtomicBool>::default();
     // The state is there: nothing else holds the account yet to end it.
     let _ = account.with_state(|state| {
-        let inbox = state.publisher.inbox.clone();
-        let subscribes = state.publisher.subscriber.subscribes.clone();
+        let publisher = &state.publisher;
         let consumer = Consumer {
             account: account.clone(),
             events,
-            inbox: inbox.clone(),
-            subscribes: subscribes.clone(),
+            inbox: publisher.inbox.clone(),
+            subscribes: publisher.subscriber.subscribes.clone(),
+            reports: publisher.reports.clone(),
             has_new_address: has_new_address.clone(),
         };
-        state.event_thread = Some(inbound::spawn_events(consumer, feeds_rx));
         let catch_up = CatchUp {
             account: account.clone(),
-            node: wiring.node.clone(),
+            publisher: publisher.clone(),
             live: wiring.live.clone(),
-            subscribes,
-            inbox,
             feeds: feeds_tx,
             has_new_address,
         };
+        state.event_thread = Some(inbound::spawn_events(consumer, feeds_rx));
         state.catch_up_thread = Some(catch_up.spawn());
     });
     Ok(account)

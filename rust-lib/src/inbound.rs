@@ -33,8 +33,8 @@ use logos_rust_sdk::{EventData, EventSubscription};
 use crate::accounts::ChatAccount;
 use crate::actions::{
     record_conversation_rejoined, record_conversation_started, record_conversation_status_changed,
-    record_members_changed, record_message_delivered, record_message_received, record_node_started,
-    set_delivery_state,
+    record_members_changed, record_message_delivered, record_message_failed,
+    record_message_received, record_message_sent, record_node_started, set_delivery_state,
 };
 use crate::catch_up::{Feed, Live};
 use crate::delivery::{delivery_info, Sent, Subscriber, Subscribes};
@@ -42,7 +42,7 @@ use crate::delivery_module::MessageReceivedEvent;
 use crate::module::{now_ms, with_node, with_node_mut, DeliveryStateKind};
 use crate::persistence::ConversationKind;
 use crate::privacy::Scope;
-use crate::reports::Outcome;
+use crate::reports::{Outcome, Reports};
 use crate::routes::{Inbox, Routes};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -90,6 +90,7 @@ pub(crate) struct Consumer {
     pub(crate) events: Receiver<Event>,
     pub(crate) inbox: Arc<Inbox>,
     pub(crate) subscribes: Subscribes,
+    pub(crate) reports: Reports,
     /// Set when a conversation starts, for the catch-up.
     pub(crate) has_new_address: Arc<AtomicBool>,
 }
@@ -377,9 +378,28 @@ impl Consumer {
             Event::ConversationMembersChanged { convo_id } => {
                 record_members_changed(&self.account, &convo_id);
             }
+            Event::MessageSent {
+                convo_id,
+                message_id,
+            } => record_message_sent(&self.account, &convo_id, &message_id),
+            Event::MessageFailed {
+                convo_id,
+                message_id,
+                reason,
+            } => {
+                let reason = reason.unwrap_or_else(|| self.reports.last_failure());
+                record_message_failed(&self.account, &convo_id, &message_id, &reason);
+            }
+            // The first comes from the peer's app by itself, the second with the
+            // peer's next message.
             Event::MessageDelivered {
                 convo_id,
                 message_id,
+            }
+            | Event::MessageAcked {
+                convo_id,
+                message_id,
+                ..
             } => {
                 record_message_delivered(&self.account, &convo_id, &message_id);
             }

@@ -28,21 +28,21 @@ panic = "abort"
 # Every libchat crate is pinned to the same rev, so their shared types agree. It is
 # our fork's: the original keeps no conversation across restarts.
 # `debug-data` gives get_debug_data what a conversation reports about itself.
-logos-generic-chat = { git = "https://github.com/marclawclaw/logos-chat.git", package = "logos-generic-chat", rev = "4413c45fc6497e2a5ae230ce0076daa72a3ad7b8", features = ["debug-data"] }
+logos-generic-chat = { git = "https://github.com/marclawclaw/logos-chat.git", package = "logos-generic-chat", rev = "080353e990074fdb0a61910bb6b9fd2255a801f7", features = ["debug-data"] }
 # The account (package `account`, under the name libchat's own crates give it):
 # the one this module keeps, whose log endorses each launch's installation.
-logos-account  = { git = "https://github.com/marclawclaw/logos-chat.git", package = "account", rev = "4413c45fc6497e2a5ae230ce0076daa72a3ad7b8" }
+logos-account  = { git = "https://github.com/marclawclaw/logos-chat.git", package = "account", rev = "080353e990074fdb0a61910bb6b9fd2255a801f7" }
 # The account's signing key, kept in `chat.db` as its seed, and the log's
 # entries, whose indices a revoke names. `account` exports neither type.
-account-log    = { git = "https://github.com/marclawclaw/logos-chat.git", package = "account-log", rev = "4413c45fc6497e2a5ae230ce0076daa72a3ad7b8" }
+account-log    = { git = "https://github.com/marclawclaw/logos-chat.git", package = "account-log", rev = "080353e990074fdb0a61910bb6b9fd2255a801f7" }
 # `HttpAuthClient`, which publishes the account's log and checks other
 # participants against theirs, on the registry's server.
-components     = { git = "https://github.com/marclawclaw/logos-chat.git", package = "components", rev = "4413c45fc6497e2a5ae230ce0076daa72a3ad7b8" }
+components     = { git = "https://github.com/marclawclaw/logos-chat.git", package = "components", rev = "080353e990074fdb0a61910bb6b9fd2255a801f7" }
 # The chat history, in `chat.db`.
-message-store  = { git = "https://github.com/marclawclaw/logos-chat.git", package = "message-store", rev = "4413c45fc6497e2a5ae230ce0076daa72a3ad7b8" }
+message-store  = { git = "https://github.com/marclawclaw/logos-chat.git", package = "message-store", rev = "080353e990074fdb0a61910bb6b9fd2255a801f7" }
 # The envelope of messages that aren't plain text. The original can't encode any
 # content type, and drops the body of one it doesn't know.
-message-types  = { git = "https://github.com/marclawclaw/logos-chat.git", package = "message-types", rev = "4413c45fc6497e2a5ae230ce0076daa72a3ad7b8" }
+message-types  = { git = "https://github.com/marclawclaw/logos-chat.git", package = "message-types", rev = "080353e990074fdb0a61910bb6b9fd2255a801f7" }
 # The connection `message-store` borrows. SQLCipher, so `chat.db` is keyed:
 # without the feature `PRAGMA key` is ignored and the file is written in plain
 # text, so enable it on our own dep rather than rely on libchat's.
@@ -90,4 +90,4 @@ xeddsa         = "=1.0.2"
 # A directory the run-log tests can rotate and prune in.
 tempfile = "3"
 # Accounts kept in memory, for the tests of the names read from their logs.
-logos-account = { git = "https://github.com/marclawclaw/logos-chat.git", package = "account", rev = "4413c45fc6497e2a5ae230ce0076daa72a3ad7b8", features = ["test-support"] }
+logos-account = { git = "https://github.com/marclawclaw/logos-chat.git", package = "account", rev = "080353e990074fdb0a61910bb6b9fd2255a801f7", features = ["test-support"] }

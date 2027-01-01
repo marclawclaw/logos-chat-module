@@ -312,6 +312,12 @@ impl ChatModule for ChatModuleImpl {
             .map_err(|e| e.to_string())
     }
 
+    fn resend_message(&mut self, convo_id: String, message_id: String) -> Result<Value, String> {
+        actions::resend_message(&convo_id.into(), &message_id)
+            .map(|()| Value::Null)
+            .map_err(|e| e.to_string())
+    }
+
     fn set_conversation_nickname(
         &mut self,
         convo_id: String,

@@ -11,6 +11,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -27,7 +28,7 @@ use crate::anonymity;
 use crate::delivery_module::MessageReceivedEvent;
 use crate::mix_parts;
 use crate::privacy::Scope;
-use crate::reports::{note_published, Outcome, Reports};
+use crate::reports::{inviting, Outcome, Reports};
 use crate::routes::{Inbox, Routes};
 
 /// `MessageReceivedEvent::source` of a message delivery_module fetched from Store
@@ -254,6 +255,17 @@ impl SdkPublisher {
                 }),
             );
         });
+    }
+
+    /// Publishes the invites that failed a while ago again.
+    pub(crate) fn invite_again(&self) {
+        for envelope in self.reports.invites_due(Instant::now()) {
+            let kept = envelope.clone();
+            if let Err(e) = inviting(|| self.clone().publish(envelope)) {
+                tracing::warn!("sending an invite again failed: {e}");
+                self.reports.keep_failed_invite(kept);
+            }
+        }
     }
 
     fn next_receipt(&self) -> PublishReceipt {
@@ -484,10 +496,8 @@ impl DeliveryService for SdkPublisher {
 
     fn publish(&mut self, envelope: AddressedEnvelope) -> Result<PublishedId, String> {
         let receipt = self.next_receipt();
-        note_published(&receipt);
-        // Reported as well as returned: libchat drops the error of a group send.
-        self.publish_as(&receipt, envelope)
-            .inspect_err(|e| self.reports.settle(receipt.clone(), Err(e.clone())))?;
+        self.reports.keep_invite(&receipt, &envelope);
+        self.publish_as(&receipt, envelope)?;
         Ok(PublishedId::Pending(receipt))
     }
 
