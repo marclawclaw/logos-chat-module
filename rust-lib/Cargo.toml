@@ -39,6 +39,9 @@ account-log    = { git = "https://github.com/logos-messaging/logos-chat.git", pa
 components     = { git = "https://github.com/logos-messaging/logos-chat.git", package = "components", rev = "6d631e0b4e57eed3f7582c3cc2d99513d4de5baa" }
 # The chat history, in `chat.db`.
 message-store  = { git = "https://github.com/logos-messaging/logos-chat.git", package = "message-store", rev = "6d631e0b4e57eed3f7582c3cc2d99513d4de5baa" }
+# The envelope of messages that aren't plain text. From our fork of libchat: the
+# original can't encode any content type, and drops the body of one it doesn't know.
+message-types  = { git = "https://github.com/marclawclaw/logos-chat.git", package = "message-types", rev = "e953b085a652a0887b12d8f0f76524b34c9cb101" }
 # The connection `message-store` borrows. SQLCipher, so `chat.db` is keyed:
 # without the feature `PRAGMA key` is ignored and the file is written in plain
 # text, so enable it on our own dep rather than rely on libchat's.

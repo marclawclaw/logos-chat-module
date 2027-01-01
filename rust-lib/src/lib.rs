@@ -33,6 +33,7 @@
 //! protected. Passphrase UX is planned.
 
 mod actions;
+mod content;
 mod delivery;
 mod display_name;
 mod inbound;
@@ -181,6 +182,20 @@ impl ChatModule for ChatModuleImpl {
 
     fn get_messages(&mut self, convo_id: String) -> Vec<Message> {
         actions::get_messages(&convo_id)
+    }
+
+    fn send_typed_message(
+        &mut self,
+        convo_id: String,
+        content: TypedContent,
+    ) -> Result<Value, String> {
+        actions::send_typed_message(&convo_id, content)
+            .map(Value::String)
+            .map_err(|e| e.to_string())
+    }
+
+    fn get_typed_messages(&mut self, convo_id: String, after_seq: i64) -> Vec<TypedMessage> {
+        actions::get_typed_messages(&convo_id, after_seq)
     }
 
     fn list_group_members(&mut self, convo_id: String) -> Vec<GroupMember> {

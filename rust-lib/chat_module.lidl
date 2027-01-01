@@ -66,13 +66,44 @@ module phi_chat_module {
     timestamp_ms: int
     ; Sender's account address; unset on messages this installation sent.
     ? sender: tstr
-    ; The chat core's id for a message this installation sent, which
-    ; message_sent and message_delivered carry too. Unset on received messages.
+    ; The chat core's id for the message, the same for everyone in the
+    ; conversation. message_sent and message_delivered carry it too. Unset on
+    ; a received message that the chat core gave none.
     ? message_id: tstr
     ; True once another member received this message, which this installation
     ; sent; false until then, and on received messages. In a group it turns
     ; true with the first member who received it, not the last, and it says
     ; nothing of whether anyone read it. Only GroupV3 reports it.
+    delivered: bool
+  }
+  type TypedContent {
+    ; The media type of the payload, such as "image/webp". Not "text/plain":
+    ; text goes through send_message.
+    content_type: tstr
+    ; The payload, in standard base64. Small ones only: about 3 KB fits through
+    ; the mixnet, and delivery_module sends what doesn't fit without it.
+    payload_base64: tstr
+    ; One line for an app that doesn't know the content type to show instead.
+    ? fallback: tstr
+    ; The message_id of the message this one is about.
+    ? in_reply_to: tstr
+  }
+  type TypedMessage {
+    ; Grows with every typed message this installation records, whatever its
+    ; conversation, and never names another one.
+    seq: int
+    ; True for a message this installation sent, false for one it received.
+    from_self: bool
+    ; The fields of TypedContent, as the sender wrote them. Nothing has checked
+    ; that the payload is what content_type says.
+    content_type: tstr
+    payload_base64: tstr
+    ? fallback: tstr
+    ? in_reply_to: tstr
+    ; The rest is as in Message.
+    timestamp_ms: int
+    ? sender: tstr
+    ? message_id: tstr
     delivered: bool
   }
   type Status {
@@ -254,6 +285,17 @@ module phi_chat_module {
   ; not that delivery sent it or that any peer received it. Fails on an unknown
   ; convo_id.
   method send_message(convo_id: tstr, content: tstr) -> result
+  ; Like send_message, for content that isn't text. Returns the message's id. It
+  ; is kept apart from the text: get_typed_messages reads it, and get_messages,
+  ; message_count, last_activity_ms and preview leave it out. Raises no
+  ; message_sent. Logos' own chat_module doesn't know typed messages, and shows
+  ; its user a line of garbled text for each.
+  method send_typed_message(convo_id: tstr, content: TypedContent) -> result
+  ; The typed messages this installation holds for a conversation whose seq is
+  ; above after_seq, oldest first and 200 at most. Start at 0, then ask again
+  ; with the last one's seq until none are left. They survive a restart. An
+  ; unknown conversation reports an empty list rather than failing.
+  method get_typed_messages(convo_id: tstr, after_seq: int) -> [TypedMessage]
   ; Label a conversation for this installation; empty clears the label. Local
   ; only — unlike a group's name, no other member sees it. Raises
   ; conversation_updated. Fails on an unknown convo_id.
@@ -273,11 +315,14 @@ module phi_chat_module {
   ; An inbound message was decrypted and recorded.
   ; sender: the sender's account address, which its account's log vouches for.
   event message_received(convo_id: tstr, content: tstr, timestamp_ms: int, sender: tstr)
+  ; An inbound typed message was decrypted and recorded as seq, which
+  ; get_typed_messages reads with an after_seq below it.
+  event typed_message_received(convo_id: tstr, seq: int)
   ; A message this installation sent was published and recorded.
   ; message_id: the chat core's id for it, as get_messages reports it.
   event message_sent(convo_id: tstr, content: tstr, timestamp_ms: int, message_id: tstr)
-  ; Another member received a message this installation sent, so get_messages
-  ; now reports it delivered. Raised once per message.
+  ; Another member received a message this installation sent, so get_messages or
+  ; get_typed_messages now reports it delivered. Raised once per message.
   event message_delivered(convo_id: tstr, message_id: tstr)
   ; A conversation was opened — by a call here, or by a peer's invite arriving.
   ; is_outgoing tells the two apart.

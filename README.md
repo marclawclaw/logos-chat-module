@@ -16,6 +16,9 @@ The aim is to stay compatible with the original. A change that the people you ch
 | Change | For people who use the original |
 |---|---|
 | Module ID, display name and docs | Nothing |
+| `get_messages` gives received messages their `message_id` too | Nothing |
+| Text that arrives in libchat's `message-types` envelope, as `chat-cli` sends it, is read. Text still goes out without one | Nothing |
+| **Typed messages**, such as images: `send_typed_message`, `get_typed_messages` and `typed_message_received` | **They see a line of garbled text for each typed message we send.** `chat-cli` shows its fallback line instead. The format is libchat's own, unchanged |
 
 A Rust [Logos Module](https://github.com/logos-co/logos-liblogos) that wraps
 [libchat](https://github.com/logos-messaging/logos-chat) and exposes
@@ -169,9 +172,8 @@ docker compose -f doctests/fleet/docker-compose.yml down
 
 ## Documentation
 
-The module's documentation is published at
-<https://marclawclaw.github.io/logos-chat-module/>, once the fork has a release, — the API reference
-generated from the contract, and the internal docs.
+The module's documentation is the API reference generated from the contract, and the internal docs. Releases of
+this fork publish it at <https://marclawclaw.github.io/logos-chat-module/>; until the first one, build it locally.
 
 ### Building the documentation
 
