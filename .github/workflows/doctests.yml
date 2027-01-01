@@ -1,6 +1,6 @@
 name: Doc-Tests
 
-# Runs chat_module's usage doc-tests via the shared doctest CLI, against the
+# Runs phi_chat_module's usage doc-tests via the shared doctest CLI, against the
 # commit under test. Each spec is an executable tutorial that builds this
 # module's `.lgx`, installs it into headless `logosctl` daemons, and drives a real
 # exchange over a delivery network: the two-instance 1:1 round-trip and
@@ -60,9 +60,9 @@ jobs:
 
       # Resolve the commit under test. For pull requests this is the PR's head
       # commit (not the synthetic merge commit); for pushes it's the pushed commit.
-      # Passed to --release-for so the doc-test builds chat_module against THIS
+      # Passed to --release-for so the doc-test builds phi_chat_module against THIS
       # commit instead of latest master. A fork PR's head commit resolves as
-      # github:logos-co/logos-chat-module/<sha> too.
+      # github:marclawclaw/logos-chat-module/<sha> too.
       - name: Resolve commit under test
         id: commit
         shell: bash
@@ -71,12 +71,12 @@ jobs:
 
       # Pre-build the closures the spec builds inline, so its bash steps hit the
       # nix store instead of compiling under the run (and inside its poll budgets).
-      # chat_module#lgx (libchat + openssl from source) is the heavy, uncached one
+      # phi_chat_module#lgx (libchat + openssl from source) is the heavy, uncached one
       # (it's the commit under test); logosctl / delivery should be attic hits.
       - name: Pre-build doc-test closures
         shell: bash
         run: |
-          ref="github:logos-co/logos-chat-module/${{ steps.commit.outputs.sha }}"
+          ref="github:marclawclaw/logos-chat-module/${{ steps.commit.outputs.sha }}"
           nix build --no-link "$ref#lgx" -L
           nix build --no-link "$ref#delivery_module-lgx" -L
           nix build --no-link "$ref#rln_module-lgx" "$ref#rln_lez_module-lgx" "$ref#membership_allocation_client_module-lgx" -L
@@ -88,12 +88,12 @@ jobs:
 
       # The runner is the shared `doctest` CLI invoked via its flake. --release-for
       # pins the {release} placeholder for logos-chat-module to the commit under
-      # test, so `github:logos-co/logos-chat-module{release}#lgx` in the spec builds
+      # test, so `github:marclawclaw/logos-chat-module{release}#lgx` in the spec builds
       # this PR/push. --continue-on-fail so the run walks every step and the report
       # is complete; the job still exits non-zero if any step failed.
       - name: Run doc-tests
         env:
-          # chat_module creates its delivery node from this file instead of the
+          # phi_chat_module creates its delivery node from this file instead of the
           # specs' delivery_preset. Empty counts as unset.
           LOGOS_CHAT_DELIVERY_CONFIG_PATH: ${{ env.NETWORK == 'local' && format('{0}/doctests/fleet/delivery.json', github.workspace) || '' }}
         run: |

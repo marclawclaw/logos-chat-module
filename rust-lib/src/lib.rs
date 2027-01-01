@@ -61,7 +61,7 @@ mod generated {
         "/generated/provider_gen.rs"
     ));
 }
-pub(crate) use generated::*;
+pub(crate) use generated::{PhiChatModule as ChatModule, *};
 
 /// Error string for the unreachable lock-poison case. The process runs under
 /// `panic = "abort"`, so a panic dies before it can poison the mutex; the arm

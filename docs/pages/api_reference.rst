@@ -3,7 +3,7 @@ API reference
 
 The module's public surface is its contract,
 `rust-lib/chat_module.lidl
-<https://github.com/logos-co/logos-chat-module/blob/master/rust-lib/chat_module.lidl>`_.
+<https://github.com/marclawclaw/logos-chat-module/blob/master/rust-lib/chat_module.lidl>`_.
 Everything on this page is rendered from that file, so it says exactly what a
 generated client can call.
 

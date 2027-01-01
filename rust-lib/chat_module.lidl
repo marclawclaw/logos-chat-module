@@ -1,5 +1,6 @@
-; chat_module — e2e-encrypted chat over delivery_module. Contract consumed by
-; the UI (logos-chat-ui) to generate its typed client.
+; phi_chat_module — e2e-encrypted chat over delivery_module. marclawclaw's fork
+; of Logos' chat_module: README.md lists what differs. Consumers generate their
+; typed client from this contract.
 ;
 ; Events push over the lp_* IPC event channel (LIDL `event` decls); the UI
 ; subscribes via on_<event>() — no polling. Status-bearing calls return
@@ -9,7 +10,7 @@
 ; (docs/lidl2rst.py renders them), so keep them true of the implementation.
 ;
 ; The record types below are the contract's source of truth for wire shapes.
-module chat_module {
+module phi_chat_module {
   version "0.4.1"
   description "Chat module for Logos: e2e-encrypted conversations over delivery_module."
   category "chat"

@@ -1,12 +1,12 @@
-name: "Load chat_module on Windows"
+name: "Load phi_chat_module on Windows"
 output: chat-module-windows.md
 project_name: logos-chat-module
 release: ""
 
 intro: |
-  This doc-test checks the Windows build of `chat_module` with its matching
+  This doc-test checks the Windows build of `phi_chat_module` with its matching
   `delivery_module` dependency. CI stages both modules into a native
-  `logosctl` session, starts the daemon, loads `chat_module`, inspects its API,
+  `logosctl` session, starts the daemon, loads `phi_chat_module`, inspects its API,
   and calls `status()`.
 
   `delivery_module` requires an RLN chain that has no Windows build, so this
@@ -15,15 +15,15 @@ intro: |
   The test uses no network. The Linux doc-tests separately exercise live
   one-to-one and group message exchanges.
 
-what_you_build: "A Windows chat_module plugin loaded and called through a native logosctl daemon."
+what_you_build: "A Windows phi_chat_module plugin loaded and called through a native logosctl daemon."
 
 what_you_learn:
-  - How to stage chat_module with its delivery_module dependency
-  - How to load chat_module and inspect its methods through logosctl
+  - How to stage phi_chat_module with its delivery_module dependency
+  - How to load phi_chat_module and inspect its methods through logosctl
   - How to call status() before bringing a delivery node online
 
 sections:
-  - title: "Load and call chat_module on Windows"
+  - title: "Load and call phi_chat_module on Windows"
     platform: windows
     step: true
     text: |
@@ -38,8 +38,8 @@ sections:
           test -f windows-logosctl/modules/capability_module/manifest.json
           mkdir -p windows-chat-smoke-config/modules
           cp -R delivery_module-install-portable-rln-optional/modules/delivery_module windows-chat-smoke-config/modules/
-          cp -R install-portable/modules/chat_module windows-chat-smoke-config/modules/
-        check_file: windows-chat-smoke-config/modules/chat_module/manifest.json
+          cp -R install-portable/modules/phi_chat_module windows-chat-smoke-config/modules/
+        check_file: windows-chat-smoke-config/modules/phi_chat_module/manifest.json
 
       - title: "Start the Windows daemon"
         text: "`--detach` returns once the daemon accepts commands."
@@ -48,18 +48,18 @@ sections:
           - "Daemon started"
 
       - title: "Load chat and its delivery dependency"
-        run: "run windows-logosctl/bin/logosctl.exe --config-dir ./windows-chat-smoke-config module load chat_module"
+        run: "run windows-logosctl/bin/logosctl.exe --config-dir ./windows-chat-smoke-config module load phi_chat_module"
         expect_contains:
-          - '"module":"chat_module"'
+          - '"module":"phi_chat_module"'
           - '"delivery_module"'
 
       - title: "Inspect the chat API"
-        run: "run windows-logosctl/bin/logosctl.exe --config-dir ./windows-chat-smoke-config module show chat_module"
+        run: "run windows-logosctl/bin/logosctl.exe --config-dir ./windows-chat-smoke-config module show phi_chat_module"
         expect_contains:
           - '"name":"status"'
 
       - title: "Call chat status"
-        run: "run windows-logosctl/bin/logosctl.exe --config-dir ./windows-chat-smoke-config call chat_module status"
+        run: "run windows-logosctl/bin/logosctl.exe --config-dir ./windows-chat-smoke-config call phi_chat_module status"
         expect_contains:
           - '"delivery_state":"stopped"'
 

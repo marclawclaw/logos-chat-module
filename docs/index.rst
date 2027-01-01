@@ -1,5 +1,12 @@
-Logos Chat Module
-=================
+φ Chat Module
+=============
+
+.. important::
+
+   marclawclaw's fork (φ) of the `Logos Chat Module
+   <https://github.com/logos-co/logos-chat-module>`_, not the original. Its module
+   ID is ``phi_chat_module``. `What differs
+   <https://github.com/marclawclaw/logos-chat-module#what-differs-from-the-original>`_.
 
 .. note::
 
@@ -11,19 +18,19 @@ Logos Chat Module
 
    **This site is the API reference** and the internal docs.
 
-The Logos Chat Module gives your application end-to-end-encrypted
+The module gives your application end-to-end-encrypted
 conversations -- one-to-one and group -- without implementing any of the
 cryptography or the transport. It is a Logos Core ``core`` module: it wraps
 `libchat <https://github.com/logos-messaging/logos-chat>`_ and reaches the network
 through
 `delivery_module <https://github.com/logos-co/logos-delivery-module>`_, so any
 other module -- or a UI -- can open a conversation and exchange messages by
-calling methods on ``chat_module``.
+calling methods on ``phi_chat_module``.
 
 Its public surface is a single `LIDL
 <https://github.com/logos-co/logos-lidl/blob/master/docs/spec.md>`_ contract,
 `rust-lib/chat_module.lidl
-<https://github.com/logos-co/logos-chat-module/blob/master/rust-lib/chat_module.lidl>`_.
+<https://github.com/marclawclaw/logos-chat-module/blob/master/rust-lib/chat_module.lidl>`_.
 Consumers generate a typed client from it, and the reference below is rendered
 from the same file.
 

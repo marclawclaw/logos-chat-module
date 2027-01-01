@@ -2,23 +2,6 @@
   {
     "name": "latest",
     "version": "latest",
-    "url": "https://logos-co.github.io/logos-chat-module/latest/"
-  },
-  {
-    "version": "0.4.1",
-    "url": "https://logos-co.github.io/logos-chat-module/v0.4.1/",
-    "preferred": true
-  },
-  {
-    "version": "0.4.0",
-    "url": "https://logos-co.github.io/logos-chat-module/v0.4.0/"
-  },
-  {
-    "version": "0.3.0",
-    "url": "https://logos-co.github.io/logos-chat-module/v0.3.0/"
-  },
-  {
-    "version": "0.2.2",
-    "url": "https://logos-co.github.io/logos-chat-module/v0.2.2/"
+    "url": "https://marclawclaw.github.io/logos-chat-module/latest/"
   }
 ]

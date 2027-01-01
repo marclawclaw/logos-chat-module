@@ -4,14 +4,14 @@ project_name: logos-chat-module
 release: ""
 
 intro: |
-  This tutorial shows how to use `chat_module` end to end, by example. A
+  This tutorial shows how to use `phi_chat_module` end to end, by example. A
   conversation takes two parties: one shares their address, the other opens a
   conversation with it, the first side joins, and messages flow both ways. That
-  round-trip spans **two** independent `chat_module` instances talking over the
+  round-trip spans **two** independent `phi_chat_module` instances talking over the
   live delivery network.
 
   So the tutorial runs two headless [`logosctl`](https://github.com/logos-co/logos-logoscore-cli)
-  daemons (Alice and Bob), each loading `chat_module` and its runtime dependency
+  daemons (Alice and Bob), each loading `phi_chat_module` and its runtime dependency
   `delivery_module`, and drives them through the `logosctl call` CLI: `init`,
   `get_address`, `set_display_name` / `get_display_name`, `create_conversation`,
   `send_message`, and reading the thread back with `list_conversations` /
@@ -25,11 +25,11 @@ intro: |
   registry, end-to-end-encrypted messages over `delivery_module`) is exactly what
   an application drives.
 
-what_you_build: "A verified end-to-end, end-to-end-encrypted message round-trip between two headless chat_module instances, with no UI."
+what_you_build: "A verified end-to-end, end-to-end-encrypted message round-trip between two headless phi_chat_module instances, with no UI."
 
 what_you_learn:
   - "Run two isolated `logosctl` daemons on one host, selected by `--config-dir`"
-  - "Bring a `chat_module` instance online with `init()` and poll `status()` until its delivery node has started"
+  - "Bring a `phi_chat_module` instance online with `init()` and poll `status()` until its delivery node has started"
   - "Drive the full round-trip over the CLI (share an address, open a conversation, reply) and observe receipt by polling `list_conversations` / `get_messages` instead of events"
   - "How the `result`-bearing methods wrap their payload as `{success, value, error}` while the collection/status getters return their value directly"
   - "Name an account with `set_display_name`, and read a peer's name with `get_display_name`"
@@ -53,42 +53,42 @@ sections:
     text: |
       One tool drives the exchange: `logosctl`, the headless module runtime, which
       also installs packages and bundles `capability_module` under `logos/modules/`.
-      Then the modules the daemons load: `chat_module`, its runtime
+      Then the modules the daemons load: `phi_chat_module`, its runtime
       dependency `delivery_module`, and the RLN chain `delivery_module` requires.
 
-      `chat_module` is built as `#lgx`, and `delivery_module` as
+      `phi_chat_module` is built as `#lgx`, and `delivery_module` as
       `#delivery_module-lgx`, a passthrough this flake re-exports from its own
       delivery input, so the running `delivery_module` is the exact rev
-      `chat_module` is built against.
+      `phi_chat_module` is built against.
     steps:
       - title: "Build logosctl"
         run: "nix build 'github:logos-co/logos-logoscore-cli#ctl' --out-link ./logos"
         check_file: "logos/bin/logosctl"
-      - title: "Build chat_module (the commit under test)"
-        run: "nix build \"github:logos-co/logos-chat-module{release}#lgx\" -o chat-lgx"
-        code_block: "nix build 'github:logos-co/logos-chat-module#lgx' -o chat-lgx"
+      - title: "Build phi_chat_module (the commit under test)"
+        run: "nix build \"github:marclawclaw/logos-chat-module{release}#lgx\" -o chat-lgx"
+        code_block: "nix build 'github:marclawclaw/logos-chat-module#lgx' -o chat-lgx"
         check_file: "chat-lgx"
         post_text: |
-          `#lgx` is the installable bundle (`chat_module` staticlib + the Qt-plugin
+          `#lgx` is the installable bundle (`phi_chat_module` staticlib + the Qt-plugin
           glue + `metadata.json`). `{release}` is pinned to this commit in CI via
           `--release-for logos-chat-module=<sha>`.
-      - title: "Build delivery_module (chat_module's runtime dependency)"
-        run: "nix build \"github:logos-co/logos-chat-module{release}#delivery_module-lgx\" -o delivery-lgx"
-        code_block: "nix build 'github:logos-co/logos-chat-module#delivery_module-lgx' -o delivery-lgx"
+      - title: "Build delivery_module (phi_chat_module's runtime dependency)"
+        run: "nix build \"github:marclawclaw/logos-chat-module{release}#delivery_module-lgx\" -o delivery-lgx"
+        code_block: "nix build 'github:marclawclaw/logos-chat-module#delivery_module-lgx' -o delivery-lgx"
         check_file: "delivery-lgx"
         post_text: |
-          Built from `chat_module`'s own flake, so the running `delivery_module` is
-          the exact rev `chat_module` is built against.
+          Built from `phi_chat_module`'s own flake, so the running `delivery_module` is
+          the exact rev `phi_chat_module` is built against.
 
       - title: "Build delivery_module's RLN chain"
         run: |
-          nix build "github:logos-co/logos-chat-module{release}#rln_module-lgx" -o rln-lgx
-          nix build "github:logos-co/logos-chat-module{release}#rln_lez_module-lgx" -o rln-lez-lgx
-          nix build "github:logos-co/logos-chat-module{release}#membership_allocation_client_module-lgx" -o allocation-client-lgx
+          nix build "github:marclawclaw/logos-chat-module{release}#rln_module-lgx" -o rln-lgx
+          nix build "github:marclawclaw/logos-chat-module{release}#rln_lez_module-lgx" -o rln-lez-lgx
+          nix build "github:marclawclaw/logos-chat-module{release}#membership_allocation_client_module-lgx" -o allocation-client-lgx
         code_block: |
-          nix build 'github:logos-co/logos-chat-module#rln_module-lgx' -o rln-lgx
-          nix build 'github:logos-co/logos-chat-module#rln_lez_module-lgx' -o rln-lez-lgx
-          nix build 'github:logos-co/logos-chat-module#membership_allocation_client_module-lgx' -o allocation-client-lgx
+          nix build 'github:marclawclaw/logos-chat-module#rln_module-lgx' -o rln-lgx
+          nix build 'github:marclawclaw/logos-chat-module#rln_lez_module-lgx' -o rln-lez-lgx
+          nix build 'github:marclawclaw/logos-chat-module#membership_allocation_client_module-lgx' -o allocation-client-lgx
         check_file: "allocation-client-lgx"
         post_text: |
           `delivery_module` requires `rln_module`, which requires `rln_lez_module`
@@ -104,7 +104,7 @@ sections:
       it scopes each daemon's control socket, client token, installed modules, and
       persistence to its own tree, so a `logosctl --config-dir alice call ...`
       always reaches Alice's daemon. That is also what isolates the two
-      `chat_module` instances on disk: the daemon assigns each module instance a
+      `phi_chat_module` instances on disk: the daemon assigns each module instance a
       directory under its config dir, and the module stores everything there.
       (Their delivery nodes need no such scoping: each picks its own listening
       ports.)
@@ -143,7 +143,7 @@ sections:
             ./logos/bin/logosctl --config-dir "$who" install delivery-lgx/*.lgx rln-lgx/*.lgx rln-lez-lgx/*.lgx allocation-client-lgx/*.lgx chat-lgx/*.lgx -y
             test -f "$who/modules/delivery_module/manifest.json"
             test -f "$who/modules/rln_module/manifest.json"
-            test -f "$who/modules/chat_module/manifest.json"
+            test -f "$who/modules/phi_chat_module/manifest.json"
           done
         code_block: |
           logosctl --config-dir alice install delivery-lgx/*.lgx rln-lgx/*.lgx rln-lez-lgx/*.lgx allocation-client-lgx/*.lgx chat-lgx/*.lgx -y
@@ -152,17 +152,17 @@ sections:
           - '"status":"ok"'
           - "delivery_module"
           - "rln_module"
-          - "chat_module"
-      - title: "Load chat_module on each (delivery_module auto-resolves)"
+          - "phi_chat_module"
+      - title: "Load phi_chat_module on each (delivery_module auto-resolves)"
         run: |
-          ./logos/bin/logosctl --config-dir alice module load chat_module
-          ./logos/bin/logosctl --config-dir bob   module load chat_module
+          ./logos/bin/logosctl --config-dir alice module load phi_chat_module
+          ./logos/bin/logosctl --config-dir bob   module load phi_chat_module
         code_block: |
-          logosctl --config-dir alice module load chat_module
-          logosctl --config-dir bob   module load chat_module
+          logosctl --config-dir alice module load phi_chat_module
+          logosctl --config-dir bob   module load phi_chat_module
         expect_contains:
           - "delivery_module"
-        post_text: "`chat_module` declares `dependencies: [delivery_module]`, so the host loads delivery_module, and with it the RLN chain, on each daemon automatically."
+        post_text: "`phi_chat_module` declares `dependencies: [delivery_module]`, so the host loads delivery_module, and with it the RLN chain, on each daemon automatically."
 
   - title: "Bring both instances online"
     step: true
@@ -177,11 +177,11 @@ sections:
     steps:
       - title: "Initialise Alice and Bob"
         run: |
-          ./logos/bin/logosctl --config-dir alice call chat_module init 'json:{"delivery_preset":"logos.dev"}'
-          ./logos/bin/logosctl --config-dir bob   call chat_module init 'json:{"delivery_preset":"logos.dev"}'
+          ./logos/bin/logosctl --config-dir alice call phi_chat_module init 'json:{"delivery_preset":"logos.dev"}'
+          ./logos/bin/logosctl --config-dir bob   call phi_chat_module init 'json:{"delivery_preset":"logos.dev"}'
         code_block: |
-          logosctl --config-dir alice call chat_module init 'json:{"delivery_preset":"logos.dev"}'
-          logosctl --config-dir bob   call chat_module init 'json:{"delivery_preset":"logos.dev"}'
+          logosctl --config-dir alice call phi_chat_module init 'json:{"delivery_preset":"logos.dev"}'
+          logosctl --config-dir bob   call phi_chat_module init 'json:{"delivery_preset":"logos.dev"}'
         expect_contains:
           - '"status":"ok"'
         post_text: |
@@ -198,7 +198,7 @@ sections:
           for who in alice bob; do
             started=""
             for i in $(seq 1 60); do
-              out=$(./logos/bin/logosctl --config-dir "$who" call chat_module status 2>/dev/null || true)
+              out=$(./logos/bin/logosctl --config-dir "$who" call phi_chat_module status 2>/dev/null || true)
               case "$out" in
                 *'"delivery_state":"online"'*|*'"delivery_state":"offline"'*) started=1; echo "${who}_STARTED"; break;;
                 *'"delivery_state":"error"'*) echo "$who delivery error: $out" >&2; tail -n 40 "$who/logs/daemon.log" >&2; exit 1;;
@@ -214,8 +214,8 @@ sections:
         code_block: |
           # poll status() until the node has started: delivery_state "online"
           # or "offline" (fail fast on "error")
-          logosctl --config-dir alice call chat_module status
-          logosctl --config-dir bob   call chat_module status
+          logosctl --config-dir alice call phi_chat_module status
+          logosctl --config-dir bob   call phi_chat_module status
           # wait for the initial delivery topic subscriptions
           sleep 5
         expect_contains:
@@ -242,12 +242,12 @@ sections:
     steps:
       - title: "Alice publishes her address"
         run: |
-          out=$(./logos/bin/logosctl --config-dir alice call chat_module get_address)
+          out=$(./logos/bin/logosctl --config-dir alice call phi_chat_module get_address)
           echo "$out"
           echo "$out" | jq -j '.result' > alice-addr.txt
           echo "alice address: $(cat alice-addr.txt)"
         code_block: |
-          logosctl --config-dir alice call chat_module get_address | jq -j '.result' > alice-addr.txt
+          logosctl --config-dir alice call phi_chat_module get_address | jq -j '.result' > alice-addr.txt
         expect_contains:
           - "alice address:"
         check_file: "alice-addr.txt"
@@ -258,11 +258,11 @@ sections:
           the registry during `init`, so the address alone lets Bob reach her.
       - title: "Alice names her account"
         run: |
-          out=$(./logos/bin/logosctl --config-dir alice call chat_module set_display_name Alice)
+          out=$(./logos/bin/logosctl --config-dir alice call phi_chat_module set_display_name Alice)
           echo "$out"
           echo "$out" | jq -e '.result.success == true' >/dev/null || { echo "set_display_name failed: $out" >&2; exit 1; }
         code_block: |
-          logosctl --config-dir alice call chat_module set_display_name Alice
+          logosctl --config-dir alice call phi_chat_module set_display_name Alice
         expect_contains:
           - '"status":"ok"'
         post_text: |
@@ -271,14 +271,14 @@ sections:
       - title: "Bob reads her name"
         run: |
           for i in $(seq 1 20); do
-            name=$(./logos/bin/logosctl --config-dir bob call chat_module get_display_name @alice-addr.txt 2>/dev/null | jq -j '.result' || true)
+            name=$(./logos/bin/logosctl --config-dir bob call phi_chat_module get_display_name @alice-addr.txt 2>/dev/null | jq -j '.result' || true)
             if [ "$name" = "Alice" ]; then echo "BOB_SEES_ALICE"; exit 0; fi
             sleep 3
           done
           echo "bob never read alice's name" >&2
           exit 1
         code_block: |
-          logosctl --config-dir bob call chat_module get_display_name @alice-addr.txt
+          logosctl --config-dir bob call phi_chat_module get_display_name @alice-addr.txt
         expect_contains:
           - "BOB_SEES_ALICE"
         post_text: |
@@ -288,13 +288,13 @@ sections:
           `display_name_changed` instead of asking again.
       - title: "Bob opens a conversation with Alice"
         run: |
-          out=$(./logos/bin/logosctl --config-dir bob call chat_module create_conversation @alice-addr.txt)
+          out=$(./logos/bin/logosctl --config-dir bob call phi_chat_module create_conversation @alice-addr.txt)
           echo "$out"
           echo "$out" | jq -e '.result.success == true' >/dev/null || { echo "create_conversation failed: $out" >&2; exit 1; }
           echo "$out" | jq -j '.result.value' > bob-convo.txt
           echo "bob convo: $(cat bob-convo.txt)"
         code_block: |
-          logosctl --config-dir bob call chat_module create_conversation @alice-addr.txt
+          logosctl --config-dir bob call phi_chat_module create_conversation @alice-addr.txt
         expect_contains:
           - '"status":"ok"'
           - "bob convo:"
@@ -306,14 +306,14 @@ sections:
       - title: "Alice joins the conversation"
         run: |
           for i in $(seq 1 50); do
-            cid=$(./logos/bin/logosctl --config-dir alice call chat_module list_conversations 2>/dev/null | jq -r --arg id "$(cat bob-convo.txt)" '.result[]? | select(.convo_id == $id) | .convo_id' || true)
+            cid=$(./logos/bin/logosctl --config-dir alice call phi_chat_module list_conversations 2>/dev/null | jq -r --arg id "$(cat bob-convo.txt)" '.result[]? | select(.convo_id == $id) | .convo_id' || true)
             if [ -n "$cid" ]; then echo "$cid" > alice-convo.txt; echo "ALICE_HAS_CONVO $cid"; break; fi
             sleep 3
           done
           [ -s alice-convo.txt ] || { echo "alice never joined the conversation" >&2; exit 1; }
         code_block: |
           # poll until Alice has processed the invite and joined
-          logosctl --config-dir alice call chat_module list_conversations | jq -r --arg id "$BOB_CONVO" '.result[] | select(.convo_id == $id) | .convo_id'
+          logosctl --config-dir alice call phi_chat_module list_conversations | jq -r --arg id "$BOB_CONVO" '.result[] | select(.convo_id == $id) | .convo_id'
         expect_contains:
           - "ALICE_HAS_CONVO"
         post_text: |
@@ -325,9 +325,9 @@ sections:
       - title: "Bob sends the first message"
         run: |
           cid=$(cat bob-convo.txt)
-          ./logos/bin/logosctl --config-dir bob call chat_module send_message "$cid" hello-from-bob
+          ./logos/bin/logosctl --config-dir bob call phi_chat_module send_message "$cid" hello-from-bob
         code_block: |
-          logosctl --config-dir bob call chat_module send_message "$BOB_CONVO" hello-from-bob
+          logosctl --config-dir bob call phi_chat_module send_message "$BOB_CONVO" hello-from-bob
         expect_contains:
           - '"status":"ok"'
         post_text: |
@@ -337,20 +337,20 @@ sections:
         run: |
           cid=$(cat alice-convo.txt)
           for i in $(seq 1 50); do
-            msgs=$(./logos/bin/logosctl --config-dir alice call chat_module get_messages "$cid" 2>/dev/null || true)
+            msgs=$(./logos/bin/logosctl --config-dir alice call phi_chat_module get_messages "$cid" 2>/dev/null || true)
             case "$msgs" in *'"content":"hello-from-bob"'*) echo "ALICE_GOT_BOB_MSG"; exit 0;; esac
             sleep 3
           done
           echo "alice never received bob's message" >&2
           for who in alice bob; do
-            echo "--- $who: chat_module's run log" >&2
+            echo "--- $who: phi_chat_module's run log" >&2
             find "$who" -name 'chat_module_*.log' -exec cat {} + >&2
             echo "--- $who: daemon.log, last 40 lines" >&2
             tail -n 40 "$who/logs/daemon.log" >&2
           done
           exit 1
         code_block: |
-          logosctl --config-dir alice call chat_module get_messages "$ALICE_CONVO"
+          logosctl --config-dir alice call phi_chat_module get_messages "$ALICE_CONVO"
         expect_contains:
           - "ALICE_GOT_BOB_MSG"
         post_text: |
@@ -361,39 +361,39 @@ sections:
       - title: "Alice replies"
         run: |
           cid=$(cat alice-convo.txt)
-          ./logos/bin/logosctl --config-dir alice call chat_module send_message "$cid" hi-bob-got-it
+          ./logos/bin/logosctl --config-dir alice call phi_chat_module send_message "$cid" hi-bob-got-it
         code_block: |
-          logosctl --config-dir alice call chat_module send_message "$ALICE_CONVO" hi-bob-got-it
+          logosctl --config-dir alice call phi_chat_module send_message "$ALICE_CONVO" hi-bob-got-it
         expect_contains:
           - '"status":"ok"'
       - title: "Bob receives Alice's reply"
         run: |
           cid=$(cat bob-convo.txt)
           for i in $(seq 1 50); do
-            msgs=$(./logos/bin/logosctl --config-dir bob call chat_module get_messages "$cid" 2>/dev/null || true)
+            msgs=$(./logos/bin/logosctl --config-dir bob call phi_chat_module get_messages "$cid" 2>/dev/null || true)
             case "$msgs" in *'"content":"hi-bob-got-it"'*) echo "BOB_GOT_REPLY"; exit 0;; esac
             sleep 3
           done
           echo "bob never received alice's reply" >&2
           for who in alice bob; do
-            echo "--- $who: chat_module's run log" >&2
+            echo "--- $who: phi_chat_module's run log" >&2
             find "$who" -name 'chat_module_*.log' -exec cat {} + >&2
             echo "--- $who: daemon.log, last 40 lines" >&2
             tail -n 40 "$who/logs/daemon.log" >&2
           done
           exit 1
         code_block: |
-          logosctl --config-dir bob call chat_module get_messages "$BOB_CONVO"
+          logosctl --config-dir bob call phi_chat_module get_messages "$BOB_CONVO"
         expect_contains:
           - "BOB_GOT_REPLY"
         post_text: |
           The same path in reverse: a real bidirectional, end-to-end-encrypted
-          round-trip between two independent headless `chat_module` instances.
+          round-trip between two independent headless `phi_chat_module` instances.
 
   - title: "Alice restarts"
     step: true
     text: |
-      `chat_module` keeps its account, its conversations and their messages in
+      `phi_chat_module` keeps its account, its conversations and their messages in
       its instance directory, which a daemon started again on the same
       `--config-dir` assigns it again. The chat core's state does not survive:
       each `init` is a new installation of the same account, so the conversation
@@ -415,29 +415,29 @@ sections:
         code_block: "logosctl --config-dir alice daemon start --detach"
         expect_contains:
           - "Daemon started"
-      - title: "Load and initialise chat_module"
+      - title: "Load and initialise phi_chat_module"
         run: |
-          ./logos/bin/logosctl --config-dir alice module load chat_module
-          ./logos/bin/logosctl --config-dir alice call chat_module init 'json:{"delivery_preset":"logos.dev"}'
+          ./logos/bin/logosctl --config-dir alice module load phi_chat_module
+          ./logos/bin/logosctl --config-dir alice call phi_chat_module init 'json:{"delivery_preset":"logos.dev"}'
         code_block: |
-          logosctl --config-dir alice module load chat_module
-          logosctl --config-dir alice call chat_module init 'json:{"delivery_preset":"logos.dev"}'
+          logosctl --config-dir alice module load phi_chat_module
+          logosctl --config-dir alice call phi_chat_module init 'json:{"delivery_preset":"logos.dev"}'
         expect_contains:
           - '"status":"ok"'
       - title: "The conversation and its messages are back"
         run: |
           cid=$(cat alice-convo.txt)
-          ./logos/bin/logosctl --config-dir alice call chat_module list_conversations \
+          ./logos/bin/logosctl --config-dir alice call phi_chat_module list_conversations \
             | jq -e --arg id "$cid" '[.result[] | select(.convo_id == $id) | .history_only] == [true]' >/dev/null \
             || { echo "alice lost the conversation, or it is not marked history_only" >&2; exit 1; }
-          msgs=$(./logos/bin/logosctl --config-dir alice call chat_module get_messages "$cid")
+          msgs=$(./logos/bin/logosctl --config-dir alice call phi_chat_module get_messages "$cid")
           echo "$msgs"
           echo "$msgs" | jq -e '[.result[] | [.content, .from_self]] == [["hello-from-bob", false], ["hi-bob-got-it", true]]' >/dev/null \
             || { echo "alice's messages did not read back in order" >&2; exit 1; }
           echo "ALICE_KEPT_HISTORY"
         code_block: |
-          logosctl --config-dir alice call chat_module list_conversations
-          logosctl --config-dir alice call chat_module get_messages "$ALICE_CONVO"
+          logosctl --config-dir alice call phi_chat_module list_conversations
+          logosctl --config-dir alice call phi_chat_module get_messages "$ALICE_CONVO"
         expect_contains:
           - "ALICE_KEPT_HISTORY"
         post_text: |
@@ -446,14 +446,14 @@ sections:
           The conversation comes back with `history_only` set.
       - title: "Her address and name are the same"
         run: |
-          addr=$(./logos/bin/logosctl --config-dir alice call chat_module get_address | jq -j '.result')
+          addr=$(./logos/bin/logosctl --config-dir alice call phi_chat_module get_address | jq -j '.result')
           [ "$addr" = "$(cat alice-addr.txt)" ] || { echo "alice's address changed: $addr" >&2; exit 1; }
-          name=$(./logos/bin/logosctl --config-dir alice call chat_module get_display_name @alice-addr.txt | jq -j '.result')
+          name=$(./logos/bin/logosctl --config-dir alice call phi_chat_module get_display_name @alice-addr.txt | jq -j '.result')
           [ "$name" = "Alice" ] || { echo "alice's name did not read back: $name" >&2; exit 1; }
           echo "ALICE_KEPT_ACCOUNT"
         code_block: |
-          logosctl --config-dir alice call chat_module get_address
-          logosctl --config-dir alice call chat_module get_display_name @alice-addr.txt
+          logosctl --config-dir alice call phi_chat_module get_address
+          logosctl --config-dir alice call phi_chat_module get_display_name @alice-addr.txt
         expect_contains:
           - "ALICE_KEPT_ACCOUNT"
         post_text: |
@@ -462,14 +462,14 @@ sections:
       - title: "Sending into it fails"
         run: |
           cid=$(cat alice-convo.txt)
-          out=$(./logos/bin/logosctl --config-dir alice call chat_module send_message "$cid" after-restart || true)
+          out=$(./logos/bin/logosctl --config-dir alice call phi_chat_module send_message "$cid" after-restart || true)
           echo "$out"
           case "$out" in
             *'previous session'*) echo "ALICE_SEND_REFUSED";;
             *) echo "send into a previous session's conversation did not fail as expected" >&2; exit 1;;
           esac
         code_block: |
-          logosctl --config-dir alice call chat_module send_message "$ALICE_CONVO" after-restart
+          logosctl --config-dir alice call phi_chat_module send_message "$ALICE_CONVO" after-restart
         expect_contains:
           - "ALICE_SEND_REFUSED"
         post_text: |
@@ -480,7 +480,7 @@ sections:
         run: |
           started=""
           for i in $(seq 1 60); do
-            out=$(./logos/bin/logosctl --config-dir alice call chat_module status 2>/dev/null || true)
+            out=$(./logos/bin/logosctl --config-dir alice call phi_chat_module status 2>/dev/null || true)
             case "$out" in
               *'"delivery_state":"online"'*|*'"delivery_state":"offline"'*) started=1; echo "ALICE_STARTED_AGAIN"; break;;
               *'"delivery_state":"error"'*) echo "alice delivery error: $out" >&2; tail -n 40 alice/logs/daemon.log >&2; exit 1;;
@@ -493,7 +493,7 @@ sections:
         code_block: |
           # poll status() until the node has started: delivery_state "online"
           # or "offline" (fail fast on "error")
-          logosctl --config-dir alice call chat_module status
+          logosctl --config-dir alice call phi_chat_module status
           # wait for her inbox subscription
           sleep 5
         expect_contains:
@@ -503,12 +503,12 @@ sections:
           hears only once her node has subscribed to it.
       - title: "Bob opens a new conversation with her"
         run: |
-          out=$(./logos/bin/logosctl --config-dir bob call chat_module create_conversation @alice-addr.txt)
+          out=$(./logos/bin/logosctl --config-dir bob call phi_chat_module create_conversation @alice-addr.txt)
           echo "$out"
           echo "$out" | jq -e '.result.success == true' >/dev/null || { echo "create_conversation failed: $out" >&2; exit 1; }
           echo "$out" | jq -j '.result.value' > bob-convo-2.txt
         code_block: |
-          logosctl --config-dir bob call chat_module create_conversation @alice-addr.txt
+          logosctl --config-dir bob call phi_chat_module create_conversation @alice-addr.txt
         expect_contains:
           - '"status":"ok"'
         post_text: |
@@ -520,7 +520,7 @@ sections:
           cid=$(cat bob-convo-2.txt)
           joined=
           for i in $(seq 1 50); do
-            if ./logos/bin/logosctl --config-dir alice call chat_module list_conversations 2>/dev/null \
+            if ./logos/bin/logosctl --config-dir alice call phi_chat_module list_conversations 2>/dev/null \
               | jq -e --arg id "$cid" '[.result[]? | select(.convo_id == $id) | .history_only] == [false]' >/dev/null; then
               joined=1; break
             fi
@@ -531,22 +531,22 @@ sections:
             find alice -name 'chat_module_*.log' -exec cat {} + >&2
             exit 1
           fi
-          ./logos/bin/logosctl --config-dir bob call chat_module send_message "$cid" hello-again
+          ./logos/bin/logosctl --config-dir bob call phi_chat_module send_message "$cid" hello-again
           for i in $(seq 1 50); do
-            msgs=$(./logos/bin/logosctl --config-dir alice call chat_module get_messages "$cid" 2>/dev/null || true)
+            msgs=$(./logos/bin/logosctl --config-dir alice call phi_chat_module get_messages "$cid" 2>/dev/null || true)
             case "$msgs" in *'"content":"hello-again"'*) echo "ALICE_GOT_NEW_CONVO"; exit 0;; esac
             sleep 3
           done
           echo "the restarted alice never received bob's message" >&2
           for who in alice bob; do
-            echo "--- $who: chat_module's run log" >&2
+            echo "--- $who: phi_chat_module's run log" >&2
             find "$who" -name 'chat_module_*.log' -exec cat {} + >&2
           done
           exit 1
         code_block: |
-          logosctl --config-dir alice call chat_module list_conversations
-          logosctl --config-dir bob   call chat_module send_message "$BOB_CONVO_2" hello-again
-          logosctl --config-dir alice call chat_module get_messages "$BOB_CONVO_2"
+          logosctl --config-dir alice call phi_chat_module list_conversations
+          logosctl --config-dir bob   call phi_chat_module send_message "$BOB_CONVO_2" hello-again
+          logosctl --config-dir alice call phi_chat_module get_messages "$BOB_CONVO_2"
         expect_contains:
           - "ALICE_GOT_NEW_CONVO"
         post_text: |
