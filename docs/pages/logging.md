@@ -36,7 +36,7 @@ was.
 ## Temporary accounts
 
 Nothing about a temporary account (`create_account`) is logged, in the file or
-on stderr. This module knows which account each of its own lines is about. The
+on stderr, except where a kept account talks to it and logs it as any other peer. This module knows which account each of its own lines is about. The
 chat core's lines do not say, so while a temporary account exists they are left
 out for every account, unless a call from a consumer raised them on behalf of an
 account that is kept. A panic in that time is recorded by its location and

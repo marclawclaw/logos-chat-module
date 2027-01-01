@@ -241,7 +241,8 @@ module chat_module {
   ;
   ; A temporary account is kept in memory only and ends with remove_account,
   ; shutdown or the module's process. It is never written to this module's
-  ; storage or log, and nobody can run as it again. What others hold stays: its
+  ; storage or log, and nobody can run as it again. What its peers hold stays,
+  ; another account here among them should the two talk to each other: its
   ; messages in their conversations, its seat in their groups, and its log and
   ; key package on the contact registry. What the host and delivery_module keep
   ; is theirs to say: delivery_module reports the topics it subscribes on its
