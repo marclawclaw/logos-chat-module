@@ -144,7 +144,7 @@ LOCAL_NETWORK = {
 
 
 class User:
-    """A Logos daemon of its own, with chat_module."""
+    """A Logos daemon of its own, with phi_chat_module."""
 
     def __init__(self, root, name, nodes, level, asked):
         self.name, self.root = name, f"{root}/{name}"
@@ -166,8 +166,8 @@ class User:
         until(60, f"{name}'s daemon", lambda: self.ctl("status", check=False).returncode == 0)
         for module in MODULES:
             self.ctl("install", package(module), "-y")
-        self.ctl("module", "load", "chat_module")
-        self.watch = self.start("events", "watch", "chat_module")
+        self.ctl("module", "load", "phi_chat_module")
+        self.watch = self.start("events", "watch", "phi_chat_module")
         time.sleep(1)
         self.init = self.call("init", "json:" + json.dumps(
             {"log_level": "debug", **({"anonymity": asked} if asked else {})}))
@@ -188,7 +188,7 @@ class User:
         return done
 
     def call(self, method, *args):
-        return json.loads(self.ctl("call", "chat_module", method, *args).stdout)["result"]
+        return json.loads(self.ctl("call", "phi_chat_module", method, *args).stdout)["result"]
 
     def ok(self, method, *args):
         answer = self.call(method, *args)
@@ -362,7 +362,8 @@ def off(nodes, alice, bob):
     check(sent_openly(alice), "alice's node sends openly")
     stop_mix(nodes)
     alice.ok("send_message", chat, "are you there")
-    bob.reads(theirs, "are you there")
+    # Bob's node can need a minute to find a relay peer again, when it was using the mix nodes.
+    bob.reads(theirs, "are you there", 180)
     check(True, "with the mix nodes stopped, an open message still arrives")
 
 
