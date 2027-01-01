@@ -40,8 +40,9 @@ module phi_chat_module {
     ; "direct" (1:1) or "group". PrivateV1 and DirectV1 are both "direct".
     kind: tstr
     ; The protocol the conversation runs, as the chat core names it, such as
-    ; "DirectV1" or "GroupV3". Absent when this installation has not recorded
-    ; it.
+    ; "DirectV1" or "GroupV3". To the one it invites, a direct conversation is a
+    ; group of two: "GroupV1" for a DirectV1, "GroupV3" for a DirectV2. Absent
+    ; when this installation has not recorded it.
     ? protocol: tstr
     ; A direct conversation's other side: its account's address, as
     ; create_conversation was given it or as its first message reported it.
@@ -58,8 +59,8 @@ module phi_chat_module {
     ; The last message's content, truncated to 160 characters, for a
     ; conversation-list preview. Absent when the conversation has no messages.
     ? preview: tstr
-    ; True for a conversation from a previous session, kept for its history
-    ; only (see init).
+    ; True for a conversation that is kept for its history only, as one from
+    ; before this module kept conversations across restarts is (see init).
     history_only: bool
   }
   type Message {
@@ -68,7 +69,10 @@ module phi_chat_module {
     ; The message text, decrypted.
     content: tstr
     ; When the message was sent (own messages) or recorded (received ones), in
-    ; milliseconds since the Unix epoch.
+    ; milliseconds since the Unix epoch. One that was fetched from the network
+    ; because it was sent while this module was away has the time its sender's
+    ; node gave it, so the list, which is in the order of recording, need not be
+    ; in the order of time.
     timestamp_ms: int
     ; Sender's account address; unset on messages this installation sent.
     ? sender: tstr
@@ -227,7 +231,10 @@ module phi_chat_module {
     ; "required" can't be honoured, because the node exists already with another
     ; level or with one this module can't tell, or because the file
     ; LOGOS_CHAT_DELIVERY_CONFIG_PATH names doesn't state it, delivery_state is
-    ; "error" with the reason, and every call that sends fails. The file decides
+    ; "error" with the reason, and every call that sends fails. Before each send
+    ; the module also asks whether the node is still the one it started on. If
+    ; delivery_module restarted and another module made its node, nothing is sent
+    ; and Status.anonymity is "unknown". The file decides
     ; the level, in its messagingOverrides.anonymityLevel: "None", "Preferred"
     ; or "Required". Status.anonymity reports the level in effect.
     ;
@@ -235,8 +242,10 @@ module phi_chat_module {
     ; - Contact lookups. Reading and publishing accounts, names and key packages
     ;   goes to the contact registry openly, so it sees this network address
     ;   together with the accounts it asks for and the account it publishes.
-    ; - Receiving. The node joins the network under its own address, and asks a
-    ;   Store node openly for the messages it missed, by their hashes.
+    ; - Receiving. The node joins the network under its own address, and asks
+    ;   Store nodes openly for what it missed: for the topics of every
+    ;   conversation here at each start, and for single messages by their hashes.
+    ;   So a Store node learns which topics this network address listens to.
     ; - Timing and size. Someone who watches both this node and the network can
     ;   match a send to the message that comes out seconds later. No cover
     ;   traffic hides when this node sends.
@@ -274,7 +283,9 @@ module phi_chat_module {
   ;
   ; The account is published to the contact registry at
   ; https://devnet.chat-kc.logos.co, or at LOGOS_CHAT_CONTACT_REGISTRY_URL when
-  ; the module's environment sets it; init fails when that is unreachable.
+  ; the module's environment sets it. The first init of an account fails when that
+  ; is unreachable. Later ones start without it, but nobody can be invited until
+  ; it answers again.
   ;
   ; Storage lives under the instance directory the host assigns; init fails when
   ; the host assigned none. Two instances therefore run side by side by giving
@@ -286,22 +297,30 @@ module phi_chat_module {
   ; the display name outlive a restart. The key is stored obfuscated, not
   ; encrypted: whoever can read the instance directory can run as the account.
   ;
-  ; Each init is a new installation of that account, which the account's log on
-  ; the chat registry endorses in place of the earlier ones, so a conversation
-  ; opened with the address after a restart reaches it. The log has room for
-  ; about 2,380 inits, fewer for each display name set; once it is full, init
-  ; fails. Conversations persist across restarts purely as history: one from a
-  ; previous session reads back with its messages and history_only set. It can
-  ; be labelled and deleted, but it cannot be sent into or invited to, and it
-  ; has no roster, until a member invites this installation back into the
-  ; group. Restoring such conversations is being worked on.
+  ; Conversations go on where they were. What was sent to them meanwhile is
+  ; fetched from the network's Store nodes once the delivery node has started, and
+  ; raises the usual events, each message dated by its sender. What arrives live
+  ; waits for that, 90 seconds at most. Store nodes keep messages for a limited
+  ; time, and this asks for the last 30 days at most. Where no Store node
+  ; answers, the module goes on and asks again every minute. A message that the
+  ; chat core had read, and this module not yet recorded, when its process was
+  ; killed is lost.
+  ;
+  ; The chat core's keys are kept in the instance directory as the account's is,
+  ; obfuscated and not encrypted. Two processes must not run from copies of one
+  ; instance directory: each would undo what the other's conversations rely on.
+  ;
+  ; Conversations from before the module kept them read back with their messages
+  ; and history_only set. Such a one can be labelled and deleted, but it cannot be
+  ; sent into or invited to, and it has no roster, until a member invites this
+  ; installation back into the group. So can one the chat core fails to load.
   method init(config: ChatConfig) -> result
   ; Stop the module: end the inbound worker, drop the chat client, and close its
   ; storage. Succeeds when the module was never initialised.
-  ; A later init() starts a fresh session from the persisted state, as the same
-  ; account. The installation ends here: the next init's installation replaces
-  ; it, and this one's conversations read back history_only. Temporary accounts
-  ; end here for good, as remove_account ends one.
+  ; A later init() goes on from the persisted state, as the same
+  ; account with the same conversations. A message that is still "sending" reads
+  ; back as "failed". Temporary accounts end here for good, as remove_account ends
+  ; one.
   method shutdown() -> result
   ; The file this module is writing its log to, in the instance directory the
   ; host assigned. Empty before init, and on a host that assigned none. It says

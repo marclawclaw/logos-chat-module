@@ -26,11 +26,12 @@ panic = "abort"
 # delivery (logoscore's delivery_module), so it depends on this transport-generic
 # crate, not the `logos-chat` facade that bundles an embedded logos delivery.
 # Every libchat crate is pinned to the same rev, so their shared types agree. It is
-# our fork's: the original keeps no conversation across restarts.
+# our fork's: the original keeps no conversation across restarts, and doesn't say
+# what became of a message.
 # `debug-data` gives get_debug_data what a conversation reports about itself.
 logos-generic-chat = { git = "https://github.com/marclawclaw/logos-chat.git", package = "logos-generic-chat", rev = "080353e990074fdb0a61910bb6b9fd2255a801f7", features = ["debug-data"] }
 # The account (package `account`, under the name libchat's own crates give it):
-# the one this module keeps, whose log endorses each launch's installation.
+# the one this module keeps, whose log endorses its installation.
 logos-account  = { git = "https://github.com/marclawclaw/logos-chat.git", package = "account", rev = "080353e990074fdb0a61910bb6b9fd2255a801f7" }
 # The account's signing key, kept in `chat.db` as its seed, and the log's
 # entries, whose indices a revoke names. `account` exports neither type.

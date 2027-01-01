@@ -102,21 +102,28 @@ impl Inbox {
     /// [`Self::passed`], unless there is nothing for the client to read.
     pub(crate) fn feed(&self, msg: &MessageReceivedEvent) -> Option<usize> {
         let mut arrived = self.lock();
-        if !self.push(&mut arrived, msg) {
-            return None;
-        }
-        // An empty payload means nothing to the client, which takes it once it has
-        // reported every event of the one before.
+        self.push(&mut arrived, msg)
+            .then(|| self.push_mark(&mut arrived))
+    }
+
+    /// The place, for [`Self::passed`], of what was pushed so far.
+    pub(crate) fn mark(&self) -> usize {
+        self.push_mark(&mut self.lock())
+    }
+
+    /// An empty payload means nothing to the client, which takes it once it has
+    /// reported every event of the one before.
+    fn push_mark(&self, arrived: &mut Arrived) -> usize {
         let _ = self.tx.send(InboundPayload {
             data: Vec::new(),
             delivery_info: None,
         });
         arrived.pushed += 1;
-        Some(arrived.pushed)
+        arrived.pushed
     }
 
-    /// Whether the client has reported every event of the message [fed](Self::feed)
-    /// at `place`.
+    /// Whether the client has reported every event of what was pushed before
+    /// `place`.
     pub(crate) fn passed(&self, place: usize) -> bool {
         let arrived = self.lock();
         arrived.pushed - self.tx.len() >= place

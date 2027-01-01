@@ -17,7 +17,12 @@ The aim is to stay compatible with the original. A change that the people you ch
 |---|---|
 | Module ID, display name and docs | Nothing |
 | `get_messages` gives received messages their `message_id` too | Nothing |
-| Text that arrives in libchat's `message-types` envelope, as `chat-cli` sends it, is read, though not which message it replies to. Text still goes out without one | Nothing |
+| Text that arrives in libchat's `message-types` envelope, as `chat-cli` sends it, is read. Text still goes out without one, unless it is a reply | Nothing |
+| **Chats and groups go on after a restart.** What was sent meanwhile is fetched from the Store nodes. The original starts over as a new installation each time | They can go on writing in the same chat |
+| **Direct chats between two users of this fork are DirectV2**, libchat's newer kind, which confirms each message. An entry in the account's public log says who can read those (`phi-chat.direct-v2`). With everyone else a direct chat is a DirectV1, as ever | Nothing: they ignore the entry. Anyone who reads the log can tell that the account uses this fork |
+| Each sent message has a status, and can be sent again: `status`, `delivered_to`, `resend_message` and `message_status_changed` | The same message a second time, which they drop |
+| **Replies**: `send_reply` and `in_reply_to`, in libchat's own envelope | **They see the text of a reply inside a line of garbled characters** |
+| **Reactions**: `set_reaction`, `reactions` and `reactions_changed`. libchat has no format for them, so the content type `text/x-reaction` is ours | **They see a line of garbled text for each reaction**, set or taken back. `chat-cli` shows "Reacted with" and the emoji |
 | **Typed messages**, such as images: `send_typed_message`, `get_typed_messages` and `typed_message_received` | **They see a line of garbled text for each typed message we send.** `chat-cli` shows its fallback line instead. The format is libchat's own, unchanged |
 | Several accounts side by side, and temporary ones: `create_account` and the calls beside it | Nothing: each is an account like any other |
 | **Hiding where messages come from**: `anonymity` in `init`'s config, off unless asked for. At `"required"`, a payload over 2,600 bytes goes out in parts that only this fork puts together | Short messages arrive as ever. **With someone who has it at `"required"`, they can't start a chat or receive a long message**: they don't see what came in parts |
@@ -102,7 +107,9 @@ in the API reference.
 
 The first `init` makes the module's account and keeps its key in the instance
 directory, so the address `get_address` reports and the name `set_display_name`
-gives it outlive a restart. The key is obfuscated there, not encrypted.
+gives it outlive a restart. libchat's state is beside it, in `identity.db`, so
+conversations go on too, and what was sent meanwhile is fetched from the
+network. Both are obfuscated there, not encrypted.
 
 `create_account` adds further accounts, which run beside that one over the same
 delivery node. One that is kept lives in `accounts/<address>` in the instance
@@ -190,8 +197,9 @@ docker compose -f doctests/fleet/docker-compose.yml down
 ## Checking against the original
 
 `tests/interop/run.py` runs this fork and Logos' released `chat_module` side by side, on a network that only they are
-in, and checks that text, groups and typed messages work between them as the table above says. Run it after a change to
-the protocol or to the version of libchat.
+in, and checks that text, groups, typed messages, replies and reactions work between them as the table above says. It
+also restarts one of ours to see its chats go on, and takes the network down to see a message fail and be sent again. Run
+it after a change to the protocol or to the version of libchat.
 
 ## Mix test
 

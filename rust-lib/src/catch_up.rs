@@ -113,11 +113,17 @@ impl Consumer {
     }
 
     fn take_one(&self, message: &MessageReceivedEvent) -> ControlFlow<()> {
-        let sent_ms = sent_at(message.timestamp);
-        self.record_pending(None);
-        let Some(place) = self.inbox.feed(message) else {
-            return ControlFlow::Continue(());
-        };
+        // What the client was given before is about now.
+        self.record_until(self.inbox.mark(), None)?;
+        match self.inbox.feed(message) {
+            Some(place) => self.record_until(place, sent_at(message.timestamp)),
+            None => ControlFlow::Continue(()),
+        }
+    }
+
+    /// Records the events of what the client was given up to `place`, as sent at
+    /// `sent_ms`.
+    fn record_until(&self, place: usize, sent_ms: Option<u64>) -> ControlFlow<()> {
         while !self.inbox.passed(place) {
             match self.events.recv_timeout(Duration::from_millis(1)) {
                 Ok(event) => self.record(event, sent_ms),
@@ -125,14 +131,10 @@ impl Consumer {
                 Err(RecvTimeoutError::Disconnected) => return ControlFlow::Break(()),
             }
         }
-        self.record_pending(sent_ms);
-        ControlFlow::Continue(())
-    }
-
-    fn record_pending(&self, sent_ms: Option<u64>) {
         for event in self.events.try_iter() {
             self.record(event, sent_ms);
         }
+        ControlFlow::Continue(())
     }
 }
 
@@ -175,7 +177,10 @@ impl CatchUp {
     }
 
     fn run(&self) {
-        let opened_ms = now_ms();
+        // The first start of all: nothing was sent to the account before.
+        if matches!(self.listened_until(), Ok(None)) {
+            self.save(now_ms());
+        }
         let holding = Cell::new(None);
         let mut asked = Asked::default();
         let mut caught_up_at = 0;
@@ -193,7 +198,7 @@ impl CatchUp {
                     holding.set(Some(now + LONGEST_HOLD));
                 }
                 self.publisher.subscriber.subscribes.wait_answered();
-                match self.round(opened_ms, &holding, &mut asked) {
+                match self.round(&holding, &mut asked) {
                     Ok(()) => {
                         (caught_up_at, retry_at) = (live.began, None);
                         saved_at = Instant::now();
@@ -230,20 +235,11 @@ impl CatchUp {
 
     /// Fetches what every address got since the account last listened, those of
     /// conversations that this starts included.
-    fn round(
-        &self,
-        opened_ms: u64,
-        holding: &Cell<Option<Instant>>,
-        asked: &mut Asked,
-    ) -> Result<(), String> {
+    fn round(&self, holding: &Cell<Option<Instant>>, asked: &mut Asked) -> Result<(), String> {
         let began_ms = now_ms();
-        let listened = self.account.with_display(|d| match &d.chat_db {
-            Some(chat_db) => persistence::listened_until(chat_db),
-            None => Ok(None),
-        });
-        let since_ms = listened
-            .map_err(|e| format!("reading when the account last listened failed: {e}"))?
-            .unwrap_or(opened_ms)
+        let since_ms = self
+            .listened_until()?
+            .unwrap_or(began_ms)
             .saturating_sub(OVERLAP_MS)
             .max(began_ms.saturating_sub(LONGEST_GAP_MS));
         *asked = Asked {
@@ -416,6 +412,14 @@ impl CatchUp {
         if holding.take().is_some() {
             let _ = self.feeds.send(Feed::Held);
         }
+    }
+
+    fn listened_until(&self) -> Result<Option<u64>, String> {
+        let listened = self.account.with_display(|d| match &d.chat_db {
+            Some(chat_db) => persistence::listened_until(chat_db),
+            None => Ok(None),
+        });
+        listened.map_err(|e| format!("reading when the account last listened failed: {e}"))
     }
 
     /// Keeps that the account has heard everything until `until_ms`.

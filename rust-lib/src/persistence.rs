@@ -139,8 +139,8 @@ pub(crate) struct ChatSession {
     /// Messages the message store holds for this conversation before
     /// `messages`, which init did not load.
     pub older_messages: usize,
-    /// From a previous session, so the client holds no conversation for it and
-    /// it is kept for its history only.
+    /// The client holds no conversation for it, as for one from before libchat's
+    /// state was kept, so it is kept for its history only.
     pub history_only: bool,
 }
 
