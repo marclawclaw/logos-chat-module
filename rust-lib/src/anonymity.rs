@@ -5,6 +5,11 @@
 //! asked for beside what the node is known to do, and [`check`] refuses every
 //! send unless the two agree. One delivery node serves the process, so there is
 //! one of these.
+//!
+//! The node can be replaced while this module runs: delivery_module may restart,
+//! and another module have it create a node that sends openly. So at
+//! [`Anonymity::Required`] each send first asks which node there is
+//! ([`check_node`]).
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -98,6 +103,8 @@ struct Setting {
     required: bool,
     /// What the delivery node is known to do.
     node: Option<Anonymity>,
+    /// That node's peer id.
+    peer_id: Option<String>,
 }
 
 impl Setting {
@@ -110,11 +117,21 @@ impl Setting {
             status_str(self.node)
         ))
     }
+
+    /// Fails when the node that `peer_id` names is not the one whose level is
+    /// known, and forgets that level.
+    fn check_node(&mut self, peer_id: &str) -> Result<(), String> {
+        if self.peer_id.as_deref() != Some(peer_id) {
+            (self.node, self.peer_id) = (None, None);
+        }
+        self.check()
+    }
 }
 
 static SETTING: Mutex<Setting> = Mutex::new(Setting {
     required: false,
     node: None,
+    peer_id: None,
 });
 
 fn setting() -> MutexGuard<'static, Setting> {
@@ -127,15 +144,32 @@ pub(crate) fn ask(asked: Option<Anonymity>) {
     *setting() = Setting {
         required: asked == Some(Anonymity::Required),
         node: None,
+        peer_id: None,
     };
 }
 
 /// Records the level of the delivery node this module uses, `None` when it
-/// can't tell. Fails when that is not the one the caller requires.
-pub(crate) fn node_runs_at(level: Option<Anonymity>) -> Result<(), String> {
+/// can't tell, and the peer id that node has. Fails when that is not the level
+/// the caller requires.
+pub(crate) fn node_runs_at(
+    level: Option<Anonymity>,
+    peer_id: Option<String>,
+) -> Result<(), String> {
     let mut setting = setting();
     setting.node = level;
+    setting.peer_id = peer_id;
     setting.check()
+}
+
+/// Whether a send must [`check_node`] first.
+pub(crate) fn is_required() -> bool {
+    setting().required
+}
+
+/// Fails while the delivery node, which has `peer_id`, may send openly although
+/// the caller requires the mix network.
+pub(crate) fn check_node(peer_id: &str) -> Result<(), String> {
+    setting().check_node(peer_id)
 }
 
 /// Forgets the delivery node, keeping what the caller asked for.
@@ -224,6 +258,7 @@ mod tests {
             let required = Setting {
                 required: true,
                 node,
+                peer_id: None,
             };
             let reason = required.check().unwrap_err();
             assert!(reason.contains(status_str(node)), "{reason}");
@@ -231,13 +266,27 @@ mod tests {
             let open = Setting {
                 required: false,
                 node,
+                peer_id: None,
             };
             assert_eq!(open.check(), Ok(()));
         }
         let required = Setting {
             required: true,
             node: Some(Anonymity::Required),
+            peer_id: None,
         };
         assert_eq!(required.check(), Ok(()));
+    }
+
+    #[test]
+    fn a_node_that_was_replaced_is_not_known_to_require_mix() {
+        let mut setting = Setting {
+            required: true,
+            node: Some(Anonymity::Required),
+            peer_id: Some("16Uiu2a".into()),
+        };
+        assert_eq!(setting.check_node("16Uiu2a"), Ok(()));
+        assert!(setting.check_node("16Uiu2b").is_err());
+        assert!(setting.check().is_err(), "from then on");
     }
 }

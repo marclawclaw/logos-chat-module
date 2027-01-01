@@ -266,8 +266,31 @@ impl SdkPublisher {
     }
 
     /// Hands `payload` to delivery_module as one message, whose outcome is
-    /// reported under `receipt`, and to the other accounts on `topic`.
+    /// reported under `receipt`, and to the other accounts on `topic`. Where
+    /// nothing may leave openly, the node is asked first if it is still the one
+    /// known to see to that.
     fn send(&self, topic: &str, payload: Vec<u8>, receipt: PublishReceipt) {
+        if !anonymity::is_required() {
+            self.send_now(topic, payload, receipt);
+            return;
+        }
+        let (publisher, topic) = (self.clone(), topic.to_owned());
+        self.subscriber.node.info(
+            "PeerId",
+            Box::new(move |res| {
+                let checked = delivery_outcome(res).and_then(|id| match id.as_str() {
+                    Some(id) => anonymity::check_node(id),
+                    None => Err(format!("PeerId is not text: {id}")),
+                });
+                match checked {
+                    Ok(()) => publisher.send_now(&topic, payload, receipt),
+                    Err(e) => publisher.reports.settle(receipt, Err(e)),
+                }
+            }),
+        );
+    }
+
+    fn send_now(&self, topic: &str, payload: Vec<u8>, receipt: PublishReceipt) {
         let accepted_tx = self.accepted_tx.clone();
         let (routes, inbox) = (self.subscriber.routes.clone(), self.inbox.clone());
         let sent = Sent {

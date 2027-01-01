@@ -27,7 +27,8 @@ use logos_account::{
 };
 use logos_generic_chat::{
     ChatClientBuilder, ClientError, ContactRegistry, ConvoStatus, DebugData, Event, GroupMetadata,
-    IdentityProvider, IdentityStore, Installation, PendingInstallation, RegistryPublishMode, SqliteStore, StorageConfig,
+    IdentityProvider, IdentityStore, Installation, PendingInstallation, RegistryPublishMode,
+    SqliteStore, StorageConfig,
 };
 use message_store::Direction;
 
@@ -415,11 +416,10 @@ fn start_installation<P>(
 where
     P: AccountProvider + AccountPublisher + Clone,
 {
-    let failed = |what: &str, e: &dyn std::fmt::Display| {
-        InitError::Internal(format!("{what} failed: {e}"))
-    };
-    let seed = persistence::account_seed(chat_db)
-        .map_err(|e| failed("read account from chat.db", &e))?;
+    let failed =
+        |what: &str, e: &dyn std::fmt::Display| InitError::Internal(format!("{what} failed: {e}"));
+    let seed =
+        persistence::account_seed(chat_db).map_err(|e| failed("read account from chat.db", &e))?;
     let signing_key = match seed {
         Some(seed) => Ed25519SigningKey::from_seed(&seed),
         None => {
@@ -480,7 +480,9 @@ where
         if !endorsed.contains(&key) {
             update = update.endorse_chat_signer(&key);
         }
-        update.publish().map_err(|e| failed("publish account", &e))?;
+        update
+            .publish()
+            .map_err(|e| failed("publish account", &e))?;
     }
     if is_new {
         // Once its endorsement is out: a kept one is taken for endorsed.
@@ -604,6 +606,9 @@ struct OwnNode {
     source: String,
     /// The anonymity level it was created with.
     anonymity: Option<Anonymity>,
+    /// Its peer id, which tells it from one created later. `None` when
+    /// delivery_module did not say.
+    peer_id: Option<String>,
 }
 
 static OWN_NODE: Mutex<Option<OwnNode>> = Mutex::new(None);
@@ -617,7 +622,7 @@ fn own_node() -> MutexGuard<'static, Option<OwnNode>> {
 /// Called by `lib.rs` *after* the module state is installed and the module lock
 /// is released, so the async completion callbacks acquire a free lock and never
 /// re-enter it. createNode → start are chained (start rejects until the node
-/// exists), with a getNodeInfo between them when createNode is refused, and
+/// exists), with a getNodeInfo between them that tells which node it is, and
 /// every step runs off the dispatch (Qt event-loop) thread, so bootstrap, which
 /// can take tens of seconds, never blocks it.
 ///
@@ -657,11 +662,28 @@ pub(crate) fn start_delivery_bootstrap(preset: &str, asked: Option<Anonymity>) {
     crate::modules()
         .delivery_module
         .create_node_async(&json, move |res| match delivery_outcome(res) {
-            Ok(_) => {
-                *own_node() = Some(OwnNode { source, anonymity });
-                start_node(anonymity);
-            }
+            Ok(_) => with_peer_id(move |peer_id| {
+                let peer_id = peer_id.ok();
+                *own_node() = Some(OwnNode {
+                    source,
+                    anonymity,
+                    peer_id: peer_id.clone(),
+                });
+                start_node(anonymity, peer_id);
+            }),
             Err(reason) => join_existing_node(source, reason),
+        });
+}
+
+/// Calls `f` with the peer id of delivery_module's node, or why it told none.
+fn with_peer_id(f: impl FnOnce(Result<String, String>) + Send + 'static) {
+    crate::modules()
+        .delivery_module
+        .get_node_info_async("PeerId", move |res| {
+            f(delivery_outcome(res).and_then(|id| match id {
+                serde_json::Value::String(id) => Ok(id),
+                other => Err(format!("PeerId is not text: {other}")),
+            }))
         });
 }
 
@@ -671,37 +693,36 @@ pub(crate) fn start_delivery_bootstrap(preset: &str, asked: Option<Anonymity>) {
 /// before it reads the config, and answers getNodeInfo only while a node
 /// exists, so an answer means the refusal was for that node.
 fn join_existing_node(source: String, reason: String) {
-    crate::modules()
-        .delivery_module
-        .get_node_info_async("Version", move |res| match delivery_outcome(res) {
-            Ok(_) => {
-                // delivery_module does not tell a node's anonymity level, so it is
-                // known of this module's own node only.
-                let own = own_node()
-                    .as_ref()
-                    .filter(|node| node.source == source)
-                    .map(|node| node.anonymity);
-                let adopted = own.is_none();
-                if adopted {
-                    let _scope = Scope::Kept.enter();
-                    tracing::warn!(
-                        "delivery_module already has a node this module did not create \
-                         from {source}; joining it with the settings it was created with"
-                    );
-                }
-                with_node_mut(|n| n.delivery_state.adopted = adopted);
-                start_node(own.flatten());
+    with_peer_id(move |peer_id| match peer_id {
+        Ok(peer_id) => {
+            // delivery_module does not tell a node's anonymity level, so it is
+            // known of this module's own node only.
+            let own = own_node()
+                .as_ref()
+                .filter(|node| node.source == source)
+                .filter(|node| node.peer_id.as_ref() == Some(&peer_id))
+                .map(|node| node.anonymity);
+            let adopted = own.is_none();
+            if adopted {
+                let _scope = Scope::Kept.enter();
+                tracing::warn!(
+                    "delivery_module already has a node this module did not create \
+                     from {source}; joining it with the settings it was created with"
+                );
             }
-            Err(_) => set_delivery_error(format!("delivery_module.createNode failed: {reason}")),
-        });
+            with_node_mut(|n| n.delivery_state.adopted = adopted);
+            start_node(own.flatten(), Some(peer_id));
+        }
+        Err(_) => set_delivery_error(format!("delivery_module.createNode failed: {reason}")),
+    });
 }
 
 /// Bootstrap step 2 of 2: start the node, which runs at the anonymity level
-/// `anonymity` where that is known. Its outcome arrives as `nodeStarted` (see
+/// `anonymity` where that is known, and has `peer_id`. Its outcome arrives as `nodeStarted` (see
 /// `record_node_started`). A node that may send openly against the caller's
 /// setting is not joined at all.
-fn start_node(anonymity: Option<Anonymity>) {
-    if let Err(e) = anonymity::node_runs_at(anonymity) {
+fn start_node(anonymity: Option<Anonymity>, peer_id: Option<String>) {
+    if let Err(e) = anonymity::node_runs_at(anonymity, peer_id) {
         set_delivery_error(format!(
             "{e}: the level is fixed when delivery_module creates its node, and changes only \
              once delivery_module restarts"
@@ -2097,7 +2118,15 @@ mod tests {
         })
         .unwrap();
 
-        record_message_received(&saro, CONVO, b"look", "raya-account", "raya-device", "m1", 1);
+        record_message_received(
+            &saro,
+            CONVO,
+            b"look",
+            "raya-account",
+            "raya-device",
+            "m1",
+            1,
+        );
         record_message_received(&saro, CONVO, &image, "raya-account", "raya-device", "m2", 2);
 
         let listed = conversations(&saro)

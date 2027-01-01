@@ -47,11 +47,7 @@ struct Arrived {
 }
 
 impl Inbox {
-    pub(crate) fn new(
-        tx: Sender<InboundPayload>,
-        feeds: Sender<Feed>,
-        scope: Scope,
-    ) -> Arc<Self> {
+    pub(crate) fn new(tx: Sender<InboundPayload>, feeds: Sender<Feed>, scope: Scope) -> Arc<Self> {
         Arc::new(Self {
             tx,
             feeds,
@@ -282,7 +278,10 @@ mod tests {
 
     fn inbox() -> (Arc<Inbox>, Receiver<InboundPayload>) {
         let (tx, rx) = crossbeam_channel::unbounded();
-        (Inbox::new(tx, crossbeam_channel::unbounded().0, Scope::Kept), rx)
+        (
+            Inbox::new(tx, crossbeam_channel::unbounded().0, Scope::Kept),
+            rx,
+        )
     }
 
     fn message(hash: &str, topic: &str) -> MessageReceivedEvent {

@@ -159,7 +159,11 @@ struct Network {
     nodes: Arc<Mutex<Vec<(usize, Routes)>>>,
     /// Whether the Store node answers.
     store_is_down: Arc<AtomicBool>,
+    /// What delivery_module says its node is.
+    peer_id: Arc<Mutex<String>>,
 }
+
+const PEER_ID: &str = "16Uiu2a";
 
 /// How many messages a page of the Store node holds.
 const STORE_PAGE: usize = 2;
@@ -233,6 +237,7 @@ struct TestNode {
 enum Call {
     Send(String, Vec<u8>),
     RefusedSend,
+    PeerId,
     StoreNodes,
     StoreQuery(Value),
     Other,
@@ -258,8 +263,12 @@ impl Node for TestNode {
     }
 
     fn info(&self, id: &str, answer: Answer) {
-        assert_eq!(id, "StoreNodes");
-        let _ = self.calls.send((Call::StoreNodes, answer));
+        let call = match id {
+            "StoreNodes" => Call::StoreNodes,
+            "PeerId" => Call::PeerId,
+            other => panic!("asked for {other}"),
+        };
+        let _ = self.calls.send((call, answer));
     }
 
     fn store_query(&self, query: &str, _: &str, answer: Answer) {
@@ -342,6 +351,7 @@ fn carry(node: usize, network: &Network, calls: &Receiver<(Call, Answer)>, ends:
     answer(match call {
         Call::Send(topic, payload) => succeeded(network.send(node, &topic, payload).into()),
         Call::RefusedSend => refused("no route"),
+        Call::PeerId => succeeded(network.peer_id.lock().unwrap().clone().into()),
         Call::StoreNodes => succeeded(json!(r#"["/dns4/store/tcp/30303"]"#)),
         Call::StoreQuery(_) if is_down => refused("dial failed"),
         Call::StoreQuery(query) => succeeded(network.answer(&query)),
@@ -735,22 +745,25 @@ fn a_failed_send_is_reported_to_the_account_that_sent_it() {
     assert!(!raised("message_failed", &saros));
 }
 
+/// Leaves the anonymity level as other tests expect it.
+struct Reset;
+
+impl Drop for Reset {
+    fn drop(&mut self) {
+        anonymity::ask(None);
+    }
+}
+
 #[test]
 fn what_goes_out_in_parts_arrives_whole() {
-    /// Leaves the level as other tests expect it.
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            anonymity::ask(None);
-        }
-    }
     let instance = Instance::new();
     let running = instance.start();
     let saro = actions::get_address();
     let raya = create(&running.wiring, "", true).unwrap();
     let _reset = Reset;
+    *instance.network.peer_id.lock().unwrap() = PEER_ID.into();
     anonymity::ask(Some(Anonymity::Required));
-    anonymity::node_runs_at(Some(Anonymity::Required)).unwrap();
+    anonymity::node_runs_at(Some(Anonymity::Required), Some(PEER_ID.into())).unwrap();
 
     let (saros, rayas) = talk(&saro, &raya);
     let large = "x".repeat(3 * mix_parts::MAX_MESSAGE);
@@ -759,6 +772,29 @@ fn what_goes_out_in_parts_arrives_whole() {
     wait_for("the large message", || {
         messages(&rayas).into_iter().find(|m| m.content == large)
     });
+}
+
+#[test]
+fn nothing_leaves_through_another_node_than_the_one_known_to_mix() {
+    let instance = Instance::new();
+    let _running = instance.start();
+    let _reset = Reset;
+    let raya = instance.peer();
+    *instance.network.peer_id.lock().unwrap() = PEER_ID.into();
+    anonymity::ask(Some(Anonymity::Required));
+    anonymity::node_runs_at(Some(Anonymity::Required), Some(PEER_ID.into())).unwrap();
+    let convo = meet(&raya);
+    let sent = instance.network.stored.lock().unwrap().len();
+
+    *instance.network.peer_id.lock().unwrap() = "16Uiu2b".into();
+    send(&convo, "hidden?");
+
+    wait_for("the failure", || {
+        raised("message_failed", &convo).then_some(())
+    });
+    assert_eq!(instance.network.stored.lock().unwrap().len(), sent);
+    let refused = send_message(&convo.into(), "hidden?").unwrap_err();
+    assert!(refused.to_string().contains("unknown"), "{refused}");
 }
 
 #[test]
@@ -903,7 +939,10 @@ fn what_store_did_not_answer_for_is_asked_for_at_the_next_start() {
             (heard(&convo) == ["hi there", "two"]).then_some(())
         });
     }
-    instance.network.store_is_down.store(false, Ordering::SeqCst);
+    instance
+        .network
+        .store_is_down
+        .store(false, Ordering::SeqCst);
 
     let _running = instance.start();
 
