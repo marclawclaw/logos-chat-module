@@ -2317,7 +2317,7 @@ fn a_backup_takes_the_place_of_an_unused_account_only() {
     let restored = restore_backup(&running.wiring, &backup, PASSPHRASE).unwrap();
 
     assert_ne!(restored, unused);
-    assert_eq!(addresses(), [restored.clone()]);
+    assert_eq!(addresses(), std::slice::from_ref(&restored));
     assert_eq!(actions::get_address(), restored);
     let conversations = list_conversations();
     assert_eq!(conversations.len(), 1);
@@ -2331,7 +2331,7 @@ fn a_backup_takes_the_place_of_an_unused_account_only() {
 
     // After a restart it is the same one, and goes beside an account that is used.
     let running = instance.start();
-    assert_eq!(addresses(), [restored.clone()]);
+    assert_eq!(addresses(), std::slice::from_ref(&restored));
     let raya_backup = {
         let path = instance.dir.path().join("raya.backup");
         let chat_db = raya.account.home.open_chat_db().unwrap();
