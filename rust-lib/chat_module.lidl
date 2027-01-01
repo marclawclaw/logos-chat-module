@@ -153,12 +153,16 @@ module chat_module {
     ;   match a send to the message that comes out seconds later. No cover
     ;   traffic hides when this node sends.
     ;
-    ; What it costs: a message takes seconds instead of a fraction of one, and
-    ; messages can arrive in another order than they were sent. A message holds
-    ; at most 16 KiB. What is larger than 2.6 KB, as every invite is, goes out in
-    ; parts that only this module, from the version with this setting, can put
-    ; together: a peer on another chat client never sees an invite sent so.
-    ; Messages of up to about 1 KB go out as the chat protocol has them.
+    ; What it costs: a message takes longer, and messages sent right after each
+    ; other can arrive in another order. A message holds at most 16 KiB. What is
+    ; larger than 2.6 KB, as every invite is, goes out in parts that only this
+    ; module, from the version with this setting, can put together: a peer on
+    ; another chat client never sees an invite sent so. What is sent after such
+    ; parts waits until they are out. Texts of up to about 800 bytes go out as
+    ; the chat protocol has them.
+    ;
+    ; With "preferred" and "required" the node is a mix node itself, and passes
+    ; on messages of others.
     ? anonymity: tstr
   }
   ; Bring the module up and join the delivery network.
@@ -328,12 +332,14 @@ module chat_module {
   ; now reports it delivered. Raised once per message.
   event message_delivered(convo_id: tstr, message_id: tstr)
   ; Delivery gave up on a message this installation sent, before it reached the
-  ; network as far as delivery can tell. message_id is the one message_sent
-  ; carried, and reason is a human-readable text, such as that the mix network
-  ; has too few nodes. Delivery tries a message for up to 15 seconds first. In a
-  ; direct conversation the message is not tried again. A group tries again by
-  ; itself every minute, five times at most, so message_delivered can still
-  ; follow.
+  ; network as far as delivery can tell. Through the mix network delivery waits
+  ; for an answer, so a message whose answer alone is lost is reported here and
+  ; arrives all the same. message_id is the one message_sent carried, and reason
+  ; is a human-readable text, such as that the mix network has too few nodes.
+  ; Delivery tries a message for up to 15 seconds first. In a direct
+  ; conversation the message is not tried again. A group tries again by itself
+  ; every minute, five times at most, so message_delivered can still follow. An
+  ; invite or a group change that delivery gave up on is only in the log.
   event message_failed(convo_id: tstr, message_id: tstr, reason: tstr)
   ; A conversation was opened — by a call here, or by a peer's invite arriving.
   ; is_outgoing tells the two apart.

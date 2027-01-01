@@ -71,7 +71,8 @@ against an RLN-optional test build of `delivery_module`.
 Load `chat_module` via `logoscore` or Basecamp.
 
 Bring-up is `init(config)`, taking a `ChatConfig` record whose every field is
-optional: `delivery_preset` (empty or absent → `logos.test`) and `log_level`.
+optional: `delivery_preset` (empty or absent → `logos.test`), `log_level` and
+`anonymity`.
 What it does, and how you learn the module is ready, is on
 [`init`](https://logos-co.github.io/logos-chat-module/latest/pages/api_reference.html#init)
 in the API reference.
@@ -87,12 +88,18 @@ JSON with `json:` so `logoscore call` sends it as an object:
 logoscore call chat_module init 'json:{"delivery_preset":"logos.test","log_level":"debug"}'
 ```
 
+With `"anonymity":"required"` the module sends only through the delivery
+network's mix, which hides the network address a message came from, and a
+message that finds no route there fails instead of going out openly. What that
+covers, what it doesn't and what it costs is on `init`'s page too.
+`status().anonymity` reports what the delivery node really does.
+
 Two environment variables, read at `init` from the environment the module
 process inherits from its host, point the module at other infrastructure:
 
 | Variable | Effect |
 |---|---|
-| `LOGOS_CHAT_DELIVERY_CONFIG_PATH` | Path to a JSON file whose object is passed to `delivery_module`'s `createNode` as is, instead of the config built from `delivery_preset`. An unreadable file or one that is not a JSON object puts delivery in the `error` state. |
+| `LOGOS_CHAT_DELIVERY_CONFIG_PATH` | Path to a JSON file whose object is passed to `delivery_module`'s `createNode` as is, instead of the config built from `delivery_preset`. An unreadable file or one that is not a JSON object puts delivery in the `error` state. Its `messagingOverrides.anonymityLevel` decides how messages are sent; with `"anonymity":"required"` and a file that doesn't say `"Required"`, delivery goes to `error` and nothing is sent. |
 | `LOGOS_CHAT_CONTACT_REGISTRY_URL` | Contact registry to publish to and resolve accounts from, instead of `https://devnet.chat-kc.logos.co`. |
 
 For example, to join your own delivery nodes:
@@ -148,6 +155,23 @@ docker compose -f doctests/fleet/docker-compose.yml up -d --wait
 LOGOS_CHAT_DELIVERY_CONFIG_PATH=$PWD/doctests/fleet/delivery.json \
   nix run github:logos-co/logos-doctest -- run doctests/chat-module-exchange.test.yaml
 docker compose -f doctests/fleet/docker-compose.yml down
+```
+
+## Mix test
+
+[`tests/mix/run.py`](tests/mix/run.py) starts a delivery network with five mix
+nodes on this machine, and two daemons that chat over it with
+`"anonymity":"required"`. It checks that messages arrive, that each left
+through the mix, and that with the mix nodes stopped a message is not sent and
+is reported. It needs Linux, Python and `logosctl`, no docker and no network:
+
+```bash
+for p in lgx delivery_module-lgx rln_module-lgx rln_lez_module-lgx membership_allocation_client_module-lgx; do
+  nix build ".#$p" -o "result-$p"
+done
+LOGOSCTL=$(command -v logosctl) CHAT=result-lgx DELIVERY=result-delivery_module-lgx \
+  RLN=result-rln_module-lgx RLN_LEZ=result-rln_lez_module-lgx \
+  ALLOCATION=result-membership_allocation_client_module-lgx python3 tests/mix/run.py
 ```
 
 ## Documentation

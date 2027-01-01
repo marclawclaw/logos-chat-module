@@ -28,10 +28,10 @@ const MARK: [u8; 5] = *b"\0mix\x01";
 const ID_LEN: usize = 16;
 const HEADER_LEN: usize = MARK.len() + ID_LEN + 2;
 
-/// The largest payload published as one mix message. logos-delivery fits a
-/// lightpush request of 3,182 bytes in one, which besides the payload holds
-/// the topics, the timestamp and, on a network with RLN, a proof of some 300
-/// bytes.
+/// The largest payload published as one mix message. logos-delivery refuses a
+/// lightpush request over 3,205 bytes, which besides the payload holds 90 bytes
+/// for the topics and the timestamp and, on a network with RLN, a proof of some
+/// 300 bytes.
 pub(crate) const MAX_MESSAGE: usize = 2_600;
 const MAX_CHUNK: usize = MAX_MESSAGE - HEADER_LEN;
 

@@ -238,15 +238,20 @@ impl SdkPublisher {
         } else {
             vec![envelope.data]
         };
-        if let [message] = messages.as_slice() {
-            self.send(&topic, message, receipt.clone());
-        } else {
-            let parts: Vec<_> = messages.iter().map(|_| self.next_receipt()).collect();
-            self.reports.split(receipt, &parts);
-            for (message, part) in messages.iter().zip(parts) {
-                self.send(&topic, message, part);
+        let parts: Vec<_> = match messages.len() {
+            1 => Vec::new(),
+            several => (0..several).map(|_| self.next_receipt()).collect(),
+        };
+        let receipts = match parts.as_slice() {
+            [] => vec![receipt.clone()],
+            parts => parts.to_vec(),
+        };
+        let publisher = self.clone();
+        self.reports.in_turn(receipt.clone(), parts, move || {
+            for (message, receipt) in messages.iter().zip(receipts) {
+                publisher.send(&topic, message, receipt);
             }
-        }
+        });
         Ok(())
     }
 }

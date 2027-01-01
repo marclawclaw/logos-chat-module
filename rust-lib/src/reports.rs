@@ -4,10 +4,17 @@
 //! delivery_module answers for each message. libchat wants one answer for each
 //! payload, which can be several messages (see `mix_parts`), and the caller
 //! wants to know which of its chat messages was not sent.
+//!
+//! What is published after a payload in parts waits until that payload is out.
+//! Mixed messages overtake each other, and a payload that large is an invite or
+//! a group change: a message that arrives before the invite to its conversation
+//! finds no one listening, and is lost.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use logos_generic_chat::{DeliveryInfo, DeliveryReport, PublishReceipt};
@@ -22,6 +29,11 @@ pub(crate) type Outcome = Result<Option<DeliveryInfo>, String>;
 /// right after its send returns, so only the sends of that moment count.
 const UNNAMED_OUTCOMES: usize = 200;
 
+/// How long a payload in parts can hold back what follows it. delivery_module
+/// gives up on a message after 15 seconds, so this only matters when it never
+/// says what became of one.
+const LONGEST_HOLD: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Debug)]
 pub(crate) struct Reports {
     /// Where libchat learns each payload's outcome.
@@ -33,13 +45,38 @@ pub(crate) struct Reports {
 struct State {
     /// The payload each part belongs to, and the part's place in it.
     parts: HashMap<PublishReceipt, (PublishReceipt, usize)>,
-    /// The ids learned so far of each payload in parts.
-    split: HashMap<PublishReceipt, Vec<Option<Option<DeliveryInfo>>>>,
+    /// The payloads in parts that are under way.
+    split: HashMap<PublishReceipt, Split>,
+    /// Payloads that wait for those, in the order they were published.
+    held: VecDeque<Held>,
     /// The chat message each unsettled payload carries.
     messages: HashMap<PublishReceipt, MessageRef>,
     /// Settled payloads no chat message was named for, oldest first, with the
     /// reason of a failure.
     unnamed: VecDeque<(PublishReceipt, Option<String>)>,
+}
+
+#[derive(Debug)]
+struct Split {
+    /// The id of each part, once learned.
+    ids: Vec<Option<Option<DeliveryInfo>>>,
+    since: Instant,
+}
+
+/// A payload that is ready to go.
+struct Held {
+    payload: PublishReceipt,
+    /// The messages that carry it, in order, when they are several.
+    parts: Vec<PublishReceipt>,
+    send: Box<dyn FnOnce() + Send>,
+}
+
+impl fmt::Debug for Held {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Held")
+            .field("payload", &self.payload)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A chat message this installation sent.
@@ -50,6 +87,28 @@ struct MessageRef {
 }
 
 impl State {
+    /// The next payload to send, unless one in parts is under way at `now`.
+    fn next(&mut self, now: Instant) -> Option<Box<dyn FnOnce() + Send>> {
+        let under_way = |split: &Split| now.duration_since(split.since) < LONGEST_HOLD;
+        if self.split.values().any(under_way) {
+            return None;
+        }
+        let Held {
+            payload,
+            parts,
+            send,
+        } = self.held.pop_front()?;
+        if !parts.is_empty() {
+            let ids = vec![None; parts.len()];
+            self.split
+                .insert(payload.clone(), Split { ids, since: now });
+            for (place, part) in parts.into_iter().enumerate() {
+                self.parts.insert(part, (payload.clone(), place));
+            }
+        }
+        Some(send)
+    }
+
     /// Takes one message's outcome. Returns the payload's, once it is known.
     fn settle(
         &mut self,
@@ -60,14 +119,14 @@ impl State {
             return Some((receipt, outcome));
         };
         // Gone once another part failed: the payload's outcome is already out.
-        let ids = self.split.get_mut(&payload)?;
+        let ids = &mut self.split.get_mut(&payload)?.ids;
         let outcome = match outcome {
             Ok(id) => {
                 ids[place] = Some(id);
                 if ids.iter().any(Option::is_none) {
                     return None;
                 }
-                let ids = self.split.remove(&payload)?;
+                let ids = self.split.remove(&payload)?.ids;
                 Ok(mix_parts::join_ids(ids.into_iter().map(Option::flatten)))
             }
             Err(reason) => {
@@ -113,14 +172,29 @@ impl Reports {
         }
     }
 
-    /// Takes `parts` as the messages that carry `payload`, in order.
-    pub(crate) fn split(&self, payload: &PublishReceipt, parts: &[PublishReceipt]) {
+    /// Calls `send`, which sends `payload`, once no payload in parts is under way.
+    /// `parts` are the messages that carry it, in order, when they are several.
+    pub(crate) fn in_turn(
+        &self,
+        payload: PublishReceipt,
+        parts: Vec<PublishReceipt>,
+        send: impl FnOnce() + Send + 'static,
+    ) {
+        let send = Box::new(send);
         self.with(|state| {
-            state.split.insert(payload.clone(), vec![None; parts.len()]);
-            for (place, part) in parts.iter().enumerate() {
-                state.parts.insert(part.clone(), (payload.clone(), place));
-            }
+            state.held.push_back(Held {
+                payload,
+                parts,
+                send,
+            })
         });
+        self.send_next();
+    }
+
+    fn send_next(&self) {
+        while let Some(send) = self.with(|state| state.next(Instant::now())) {
+            send();
+        }
     }
 
     /// Reports what became of the message published under `receipt`.
@@ -130,6 +204,7 @@ impl Reports {
             let unsent = state.unsent(&payload, outcome.as_ref().err());
             Some((payload, outcome, unsent))
         });
+        self.send_next();
         let Some((receipt, outcome, unsent)) = settled else {
             return;
         };
@@ -222,7 +297,7 @@ mod tests {
     #[test]
     fn a_payload_in_parts_is_reported_once_every_part_is_out() {
         let (reports, rx) = reports();
-        reports.split(&receipt(9), &[receipt(1), receipt(2)]);
+        reports.in_turn(receipt(9), vec![receipt(1), receipt(2)], || ());
 
         reports.settle(receipt(2), Ok(info(b"b")));
         assert!(heard(&rx).is_empty());
@@ -233,12 +308,51 @@ mod tests {
     #[test]
     fn a_payload_in_parts_fails_once_with_its_first_failed_part() {
         let (reports, rx) = reports();
-        reports.split(&receipt(9), &[receipt(1), receipt(2), receipt(3)]);
+        let parts = vec![receipt(1), receipt(2), receipt(3)];
+        reports.in_turn(receipt(9), parts, || ());
 
         reports.settle(receipt(1), Ok(info(b"a")));
         reports.settle(receipt(2), Err("no route".into()));
         reports.settle(receipt(3), Err("no route".into()));
         assert_eq!(heard(&rx), [(receipt(9), None)]);
+    }
+
+    #[test]
+    fn what_follows_a_payload_in_parts_waits_until_it_is_out() {
+        let (reports, _rx) = reports();
+        let (sent_tx, sent) = crossbeam_channel::unbounded();
+        let publish = |n: u8, parts: Vec<PublishReceipt>| {
+            let sent_tx = sent_tx.clone();
+            reports.in_turn(receipt(n), parts, move || sent_tx.send(n).unwrap());
+        };
+        let sent = || sent.try_iter().collect::<Vec<_>>();
+
+        publish(1, vec![]);
+        publish(2, vec![receipt(21), receipt(22)]);
+        publish(3, vec![receipt(31), receipt(32)]);
+        publish(4, vec![]);
+        publish(5, vec![]);
+        assert_eq!(sent(), [1, 2]);
+
+        reports.settle(receipt(1), Ok(None));
+        reports.settle(receipt(21), Ok(None));
+        assert!(sent().is_empty());
+        reports.settle(receipt(22), Ok(None));
+        assert_eq!(sent(), [3]);
+        reports.settle(receipt(32), Err("no route".into()));
+        assert_eq!(sent(), [4, 5]);
+    }
+
+    #[test]
+    fn a_payload_never_reported_holds_back_the_next_for_a_while_only() {
+        let (reports, _rx) = reports();
+        reports.in_turn(receipt(9), vec![receipt(1), receipt(2)], || ());
+        reports.in_turn(receipt(8), vec![], || ());
+        reports.with(|state| {
+            let now = Instant::now();
+            assert!(state.next(now).is_none());
+            assert!(state.next(now + LONGEST_HOLD).is_some());
+        });
     }
 
     #[test]
