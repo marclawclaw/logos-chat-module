@@ -315,7 +315,7 @@ sections:
         expect_contains:
           - "CAROL_INVITED"
         post_text: |
-          Group membership is symmetric: any member can add another, and the
+          Any member can add another until an admin says otherwise, and the
           instance that made the add sends the newcomer the welcome.
       - title: "Carol joins"
         run: |
@@ -378,8 +378,8 @@ sections:
         expect_contains:
           - "PROTOCOL GroupV3"
         post_text: |
-          A group's `protocol` is `GroupV3`, and a direct conversation's is
-          `DirectV1`. The module keeps it in chat.db, so a conversation from
+          A group's `protocol` is `GroupV3`. A direct conversation's is `DirectV2`
+          with an account that reads it, and `DirectV1` with any other. The module keeps it in chat.db, so a conversation from
           an earlier session still names it.
       - title: "Every member holds the same group state"
         run: |
