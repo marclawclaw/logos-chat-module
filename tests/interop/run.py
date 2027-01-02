@@ -479,9 +479,11 @@ def check_unconfirmed(ana, ben, lou, noa):
             ben.online()
     for kind, chat in chats.items():
         # He doesn't write. His app alone has to say it.
-        for n in range(rounds):
-            until(f"{kind} {n} is {ana.status(chat, f'{kind} {n}')}, though ben has it", 300,
-                  lambda: ana.status(chat, f"{kind} {n}") == "delivered")
+        lacks = lambda: [f"{kind} {n}" for n in range(rounds) if ana.status(chat, f"{kind} {n}") != "delivered"]
+        try:
+            until("", 300, lambda: not lacks())
+        except Failed:
+            raise Failed(f"after 300 s ana isn't told that ben has {lacks()}") from None
         texts = ben.texts(chat)
         if [t for t in texts if t.startswith(kind)] != [f"{kind} {n}" for n in range(rounds)]:
             raise Failed(f"{kind}: ben has {texts}")
