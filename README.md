@@ -116,7 +116,9 @@ The first `init` makes the module's account and keeps its key in the instance
 directory, so the address `get_address` reports and the name `set_display_name`
 gives it outlive a restart. libchat's state is beside it, in `identity.db`, so
 conversations go on too, and what was sent meanwhile is fetched from the
-network. Both are obfuscated there, not encrypted.
+network. Both are encrypted under a random key in the system keyring (GNOME Keyring or
+KWallet), or in a file beside them where no keyring can be reached, which protects
+little. `get_status` says which, in `key_in`, and the key moves once there is a keyring.
 
 An account can run on several computers. `save_backup` writes it to a file under a
 passphrase, and `restore_backup` runs it from that file on another computer, or on a

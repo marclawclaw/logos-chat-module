@@ -33,6 +33,7 @@ use crate::persistence::{self, AppState};
 use crate::privacy::{Entered, Presence, Scope};
 use crate::reports::Reports;
 use crate::routes::{Inbox, Routes};
+use crate::store_key::{self, StoreKey};
 use crate::AccountInfo;
 
 // ── Conversation handles ─────────────────────────────────────────────────────
@@ -105,20 +106,13 @@ impl Home {
     }
 
     /// Opens the account's `chat.db`.
-    pub(crate) fn open_chat_db(&self) -> Result<Connection, InitError> {
+    pub(crate) fn open_chat_db(&self, key: &StoreKey) -> Result<Connection, InitError> {
         match self.dir() {
-            Some(dir) => persistence::open(&dir.join(CHAT_DB), &db_key(dir)),
+            Some(dir) => persistence::open(&dir.join(CHAT_DB), key.as_str()),
             None => persistence::open_in_memory(),
         }
         .map_err(|e| InitError::Internal(format!("open {CHAT_DB} failed: {e}")))
     }
-}
-
-/// Static key derived from a directory, for the databases in it. Not secret;
-/// satisfies SQLCipher's keying requirement. A user-provided passphrase is a
-/// future enhancement.
-pub(crate) fn db_key(dir: &Path) -> String {
-    format!("rust-chat-{}", dir.display().to_string().replace('/', "_"))
 }
 
 const CHAT_DB: &str = "chat.db";
@@ -157,6 +151,17 @@ pub(crate) fn finish_replacing(dir: &Path) -> Result<(), InitError> {
     finished
         .and_then(|()| fs::remove_dir_all(&replaced))
         .map_err(|e| InitError::Internal(format!("clearing {} failed: {e}", replaced.display())))
+}
+
+/// Makes the databases in `dir` ready to be opened with `key`, whatever was cut short
+/// and however old they are.
+pub(crate) fn make_ready(dir: &Path, key: &StoreKey) -> Result<(), InitError> {
+    finish_replacing(dir)?;
+    for db in [IDENTITY_DB, CHAT_DB] {
+        store_key::adopt(&dir.join(db), &store_key::guessable(dir), key)
+            .map_err(|e| InitError::Internal(format!("encrypting {db} failed: {e}")))?;
+    }
+    Ok(())
 }
 
 /// An account's client and the workers on it (client lock).
@@ -331,6 +336,8 @@ enum Topics {
 pub(crate) struct Wiring {
     /// The instance directory the host assigned.
     pub instance_dir: PathBuf,
+    /// Of every database in it.
+    pub key: StoreKey,
     pub registry_url: String,
     node: Arc<dyn Node>,
     pub routes: Routes,
@@ -362,6 +369,7 @@ impl Wiring {
     /// the bridge too.
     pub(crate) fn new(
         instance_dir: PathBuf,
+        key: StoreKey,
         registry_url: String,
         node: Arc<dyn Node>,
     ) -> (Self, BridgeEnds) {
@@ -372,6 +380,7 @@ impl Wiring {
         (
             Self {
                 instance_dir,
+                key,
                 registry_url,
                 node,
                 routes: Routes::default(),
@@ -612,7 +621,7 @@ fn make(
         fs::create_dir_all(dir)
             .map_err(|e| CoreError::Internal(format!("cannot create {}: {e}", dir.display())))?;
     }
-    let chat_db = home.open_chat_db()?;
+    let chat_db = home.open_chat_db(&wiring.key)?;
     persistence::save_account_seed(&chat_db, &signing_key.seed())?;
     let account = start(wiring, home.clone(), chat_db)?;
     if !name.is_empty() {
@@ -668,14 +677,19 @@ pub(crate) fn remove(wiring: &Wiring, address: &str) -> Result<(), CoreError> {
 
 /// Writes the account at `address` to the new file `to`, encrypted under
 /// `passphrase`.
-pub(crate) fn save_backup(address: &str, to: &Path, passphrase: &str) -> Result<(), CoreError> {
+pub(crate) fn save_backup(
+    key: &StoreKey,
+    address: &str,
+    to: &Path,
+    passphrase: &str,
+) -> Result<(), CoreError> {
     let account = find_named(address)?;
     if account.home == Home::Memory {
         return Err(CoreError::TemporaryAccount);
     }
     // A connection of its own, so the account goes on while a long history is copied.
     let network = with_node(|n| n.private_network.clone());
-    backup::write(&account.home.open_chat_db()?, &network, to, passphrase)?;
+    backup::write(&account.home.open_chat_db(key)?, &network, to, passphrase)?;
     tracing::info!("saved a backup of an account");
     Ok(())
 }
@@ -701,9 +715,7 @@ pub(crate) fn restore_backup(
     let network = with_node(|n| n.private_network.clone());
     let account = with_staging(wiring, |staging| {
         let chat_db = staging.join(CHAT_DB);
-        let address = backup::read(from, &network, passphrase, &chat_db, |a| {
-            db_key(&new_dir(a))
-        })?;
+        let address = backup::read(from, &network, passphrase, &chat_db, &wiring.key)?;
         if list().iter().any(|a| a.address == address.to_string()) {
             return Err(CoreError::AccountExists);
         }
@@ -735,13 +747,15 @@ pub(crate) fn rejoin(wiring: &Wiring, address: &str) -> Result<(), CoreError> {
     if !account.with_display(|d| d.devices.is_removed()) {
         return Err(CoreError::DeviceNotRemoved);
     }
-    let dir = account.home.dir().ok_or(CoreError::TemporaryAccount)?;
+    if account.home == Home::Memory {
+        return Err(CoreError::TemporaryAccount);
+    }
     with_staging(wiring, |staging| {
         let chat_db = staging.join(CHAT_DB);
         backup::create_private(&chat_db)
             .map_err(|e| CoreError::Internal(format!("writing {CHAT_DB} failed: {e}")))?;
-        let old = account.home.open_chat_db()?;
-        persistence::copy_for_new_installation(&old, &chat_db, &db_key(dir))?;
+        let old = account.home.open_chat_db(&wiring.key)?;
+        persistence::copy_for_new_installation(&old, &chat_db, wiring.key.as_str())?;
         drop(old);
         replace(wiring, &account, staging)
     })?;
@@ -788,7 +802,13 @@ fn replace(
     };
     let known = old.with_display(|d| d.devices.clone());
     old.end(Topics::Unsubscribe);
-    let open = || start(wiring, old.home.clone(), old.home.open_chat_db()?);
+    let open = || {
+        start(
+            wiring,
+            old.home.clone(),
+            old.home.open_chat_db(&wiring.key)?,
+        )
+    };
     let started = move_databases(dir, &replaced)
         .and_then(|()| move_databases(staging, dir))
         .map_err(|e| InitError::Internal(format!("replacing the account failed: {e}")))
@@ -887,9 +907,9 @@ fn start_kept(
     address: &AccountAddr,
     dir: PathBuf,
 ) -> Result<Arc<ChatAccount>, InitError> {
-    finish_replacing(&dir)?;
+    make_ready(&dir, &wiring.key)?;
     let home = Home::Kept(dir);
-    let chat_db = home.open_chat_db()?;
+    let chat_db = home.open_chat_db(&wiring.key)?;
     // Starting without its key would make another account under this name.
     let seed = persistence::account_seed(&chat_db)
         .map_err(|e| InitError::Internal(format!("read account from chat.db failed: {e}")))?;

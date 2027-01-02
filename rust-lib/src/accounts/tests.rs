@@ -316,7 +316,8 @@ impl Link {
             refusing: refusing.clone(),
             calls: calls_tx,
         });
-        let (wiring, ends) = Wiring::new(dir.to_owned(), registry_url.to_owned(), node);
+        let key = StoreKey::in_file(dir);
+        let (wiring, ends) = Wiring::new(dir.to_owned(), key, registry_url.to_owned(), node);
         let routes = wiring.routes.clone();
         network.nodes.lock().unwrap().push((id, routes));
         let stop = Arc::new(AtomicBool::new(false));
@@ -378,8 +379,9 @@ struct Running(Link);
 
 impl Running {
     fn start(dir: &Path, link: Link) -> Self {
+        make_ready(dir, &link.wiring.key).unwrap();
         let home = Home::Primary(dir.to_owned());
-        let chat_db = home.open_chat_db().unwrap();
+        let chat_db = home.open_chat_db(&link.wiring.key).unwrap();
         add(start(&link.wiring, home, chat_db).unwrap());
         restore(&link.wiring);
         Self(link)
@@ -479,7 +481,7 @@ impl Instance {
         let dir = tempfile::tempdir().unwrap();
         let link = Link::new(dir.path(), &self.registry_url, &self.network);
         let home = Home::Primary(dir.path().to_owned());
-        let chat_db = home.open_chat_db().unwrap();
+        let chat_db = home.open_chat_db(&link.wiring.key).unwrap();
         Peer {
             account: start(&link.wiring, home, chat_db).unwrap(),
             _link: link,
@@ -1225,7 +1227,7 @@ fn a_profile_from_before_opens_as_the_primary_account() {
             .unwrap();
     }
 
-    let _running = instance.start();
+    let running = instance.start();
 
     let saro = AccountAddr::from(&Ed25519SigningKey::from_seed(&seed).verifying_key());
     assert_eq!(actions::get_address(), saro.to_string());
@@ -1235,6 +1237,16 @@ fn a_profile_from_before_opens_as_the_primary_account() {
     assert_eq!(conversations[0].account, saro.to_string());
     assert_eq!(conversations[0].nickname.as_deref(), Some("raya"));
     assert!(primary().is_primary());
+
+    // Nobody can make its key any more.
+    drop(running);
+    for db in [CHAT_DB, IDENTITY_DB] {
+        let conn = Connection::open(instance.dir.path().join(db)).unwrap();
+        let guess = store_key::guessable(instance.dir.path());
+        conn.pragma_update(None, "key", guess).unwrap();
+        let read = conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()));
+        assert!(read.is_err(), "{db}");
+    }
 }
 
 #[test]
@@ -2114,7 +2126,11 @@ fn backup_of(instance: &Instance, account: &str) -> PathBuf {
     static MADE: AtomicUsize = AtomicUsize::new(0);
     let name = format!("{}.backup", MADE.fetch_add(1, Ordering::SeqCst));
     let path = instance.dir.path().join(name);
-    save_backup(account, &path, PASSPHRASE).unwrap();
+    let dir = match &find_named(account).unwrap().home {
+        Home::Kept(dir) => dir.ancestors().nth(2).unwrap().to_owned(),
+        home => home.dir().unwrap().to_owned(),
+    };
+    save_backup(&StoreKey::in_file(&dir), account, &path, PASSPHRASE).unwrap();
     path
 }
 
@@ -2124,9 +2140,9 @@ fn second_computer(instance: &Instance, backup: &Path) -> Peer {
     let dir = tempfile::tempdir().unwrap();
     let link = Link::new(dir.path(), &instance.registry_url, &instance.network);
     let chat_db = dir.path().join(CHAT_DB);
-    crate::backup::read(backup, "", PASSPHRASE, &chat_db, |_| db_key(dir.path())).unwrap();
+    crate::backup::read(backup, "", PASSPHRASE, &chat_db, &link.wiring.key).unwrap();
     let home = Home::Primary(dir.path().to_owned());
-    let chat_db = home.open_chat_db().unwrap();
+    let chat_db = home.open_chat_db(&link.wiring.key).unwrap();
     Peer {
         account: start(&link.wiring, home, chat_db).unwrap(),
         _link: link,
@@ -2339,7 +2355,11 @@ fn a_backup_takes_the_place_of_an_unused_account_only() {
     assert_eq!(addresses(), std::slice::from_ref(&restored));
     let raya_backup = {
         let path = instance.dir.path().join("raya.backup");
-        let chat_db = raya.account.home.open_chat_db().unwrap();
+        let chat_db = raya
+            .account
+            .home
+            .open_chat_db(&raya._link.wiring.key)
+            .unwrap();
         crate::backup::write(&chat_db, "", &path, PASSPHRASE).unwrap();
         path
     };
@@ -2363,6 +2383,7 @@ fn a_backup_takes_the_place_of_an_unused_account_only() {
 fn a_backup_that_cannot_be_used_changes_nothing() {
     let instance = Instance::new();
     let running = instance.start();
+    let key = &running.wiring.key;
     let saro = actions::get_address();
     let temporary = create(&running.wiring, "", true).unwrap();
     let at = |name: &str| instance.dir.path().join(name);
@@ -2371,18 +2392,27 @@ fn a_backup_that_cannot_be_used_changes_nothing() {
         assert!(refusal.contains(why), "{refusal}");
     };
 
-    refused(save_backup(&saro, &at("a"), "too short"), "12 characters");
     refused(
-        save_backup(&saro, Path::new("a"), PASSPHRASE),
+        save_backup(key, &saro, &at("a"), "too short"),
+        "12 characters",
+    );
+    refused(
+        save_backup(key, &saro, Path::new("a"), PASSPHRASE),
         "absolute path",
     );
     refused(
-        save_backup(&saro, &at("none/a"), PASSPHRASE),
+        save_backup(key, &saro, &at("none/a"), PASSPHRASE),
         "can't be written",
     );
-    refused(save_backup(&temporary, &at("a"), PASSPHRASE), "temporary");
-    save_backup(&saro, &at("a"), PASSPHRASE).unwrap();
-    refused(save_backup(&saro, &at("a"), PASSPHRASE), "exists already");
+    refused(
+        save_backup(key, &temporary, &at("a"), PASSPHRASE),
+        "temporary",
+    );
+    save_backup(key, &saro, &at("a"), PASSPHRASE).unwrap();
+    refused(
+        save_backup(key, &saro, &at("a"), PASSPHRASE),
+        "exists already",
+    );
     let bytes = fs::read(at("a")).unwrap();
     assert!(!bytes.starts_with(b"SQLite"), "encrypted");
     #[cfg(unix)]
@@ -2404,7 +2434,11 @@ fn a_backup_that_cannot_be_used_changes_nothing() {
     fs::remove_file(at("b")).unwrap();
     // One of somebody else, which the registry doesn't let in.
     let raya = instance.peer();
-    let chat_db = raya.account.home.open_chat_db().unwrap();
+    let chat_db = raya
+        .account
+        .home
+        .open_chat_db(&raya._link.wiring.key)
+        .unwrap();
     crate::backup::write(&chat_db, "", &at("c"), PASSPHRASE).unwrap();
     instance.registry.refuse(&raya.address());
     assert!(restore(at("c"), PASSPHRASE).is_err());

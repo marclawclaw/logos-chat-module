@@ -1,6 +1,6 @@
 [package]
 name     = "chat_module"
-version  = "0.6.1"
+version  = "0.7.0"
 edition  = "2021"
 
 [lib]
@@ -81,6 +81,9 @@ base64         = "0.22"
 # Names the payloads that go over the mix network in parts. Already in the
 # graph, so declaring it builds nothing new.
 sha2           = "0.10"
+# The random key of the databases. Already in the graph, so declaring it builds
+# nothing new.
+getrandom      = "0.3"
 
 # libchat's `crypto` crate is written for the xeddsa 1.0 API. Cargo's
 # default SemVer resolution would pick 1.1.0 (released since), whose
@@ -88,6 +91,10 @@ sha2           = "0.10"
 # `crypto` crate. Pin to 1.0.2 (libchat's own declared version) to keep
 # the transitive build working.
 xeddsa         = "=1.0.2"
+
+# The system keyring, which keeps that key: GNOME Keyring, KWallet and others.
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "6", default-features = false, features = ["rt-default", "crypto-rust"] }
 
 [dev-dependencies]
 # A directory the run-log tests can rotate and prune in.

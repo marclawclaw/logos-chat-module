@@ -14,6 +14,7 @@ use rusqlite::{Connection, ErrorCode};
 
 use crate::actions::CoreError;
 use crate::persistence;
+use crate::store_key::StoreKey;
 
 /// The shortest passphrase a backup is made under. Whoever gets hold of the file can
 /// try one after the other for as long as they like.
@@ -93,15 +94,15 @@ pub(crate) fn create_private(path: &Path) -> std::io::Result<()> {
     options.open(path).map(drop)
 }
 
-/// Copies the backup `from` to `to`, where it is a `chat.db` keyed with what `key`
-/// says for its account. Returns that account. Fails for one from another network than
+/// Copies the backup `from` to `to`, where it is a `chat.db` keyed with `key`.
+/// Returns its account. Fails for one from another network than
 /// `network`.
 pub(crate) fn read(
     from: &Path,
     network: &str,
     passphrase: &str,
     to: &Path,
-    key: impl FnOnce(&AccountAddr) -> String,
+    key: &StoreKey,
 ) -> Result<AccountAddr, CoreError> {
     let unreadable = |e: std::io::Error| {
         CoreError::BadArgument(format!("{} can't be read: {e}", from.display()))
@@ -134,7 +135,7 @@ pub(crate) fn read(
         ));
     }
     conn.execute_batch("DROP TABLE backup")?;
-    conn.pragma_update(None, "rekey", key(&address))?;
+    conn.pragma_update(None, "rekey", key.as_str())?;
     conn.close().map_err(|(_, e)| e)?;
     Ok(address)
 }

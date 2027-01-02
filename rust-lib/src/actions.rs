@@ -32,7 +32,7 @@ use logos_generic_chat::{
 use message_store::Direction;
 
 use crate::accounts::{
-    self, db_key, AccountState, BridgeEnds, ChatAccount, ConvoHandle, Display, Home, Wiring,
+    self, AccountState, BridgeEnds, ChatAccount, ConvoHandle, Display, Home, Wiring,
 };
 use crate::anonymity::{self, Anonymity};
 use crate::catch_up::Feed;
@@ -46,6 +46,7 @@ use crate::reaction::{self, Reaction};
 use crate::reports::inviting;
 use crate::revision::{self, Revision};
 use crate::status;
+use crate::store_key::{KeyIn, StoreKey, SystemKeyring};
 use crate::timer;
 use crate::{Conversation, GroupMember, Message, Status, TypedContent, TypedMessage};
 
@@ -231,7 +232,9 @@ pub(crate) fn initialize(
         None => tracing::info!("contact registry: {registry_url}"),
     }
     let node = Arc::new(DeliveryModuleNode::connect());
-    let (wiring, ends) = Wiring::new(persistence_path, registry_url, node);
+    let key = StoreKey::open(&persistence_path, &SystemKeyring).map_err(InitError::Internal)?;
+    let key_in = key.key_in;
+    let (wiring, ends) = Wiring::new(persistence_path, key, registry_url, node);
 
     // Do the fallible *local* setup (store open, client build) before touching
     // delivery_module. The node's lifecycle is irreversible — createNode rejects
@@ -240,9 +243,9 @@ pub(crate) fn initialize(
     // node exists; otherwise a partial init would strand a started, unowned node
     // with no workers and no way to stop it. Building the client subscribes the
     // core's inbound addresses, which queue on `subscribe_rx` until the node starts.
-    accounts::finish_replacing(&wiring.instance_dir)?;
+    accounts::make_ready(&wiring.instance_dir, &wiring.key)?;
     let home = Home::Primary(wiring.instance_dir.clone());
-    let chat_db = home.open_chat_db()?;
+    let chat_db = home.open_chat_db(&wiring.key)?;
     // Before the client is built: its worker publishes at once, and what it
     // publishes waits while the node is starting.
     with_node_mut(|n| n.delivery_state = DeliveryState::initialising());
@@ -257,6 +260,7 @@ pub(crate) fn initialize(
     let (name_reads, names_thread) = crate::names::spawn(HttpAuthClient::new(&wiring.registry_url));
     with_node_mut(|n| {
         n.private_network = network.id().to_owned();
+        n.key_in = Some(key_in);
         n.names = Names::new(name_reads);
     });
     accounts::add(primary);
@@ -284,7 +288,7 @@ pub(crate) fn open_account(
     let mut storage = match home.dir() {
         Some(dir) => SqliteStore::new(StorageConfig::Encrypted {
             path: dir.join(IDENTITY_DB).display().to_string(),
-            key: db_key(dir),
+            key: wiring.key.as_str().to_owned(),
         })
         .map_err(|e| InitError::Internal(format!("open {IDENTITY_DB} failed: {e}")))?,
         None => SqliteStore::in_memory(),
@@ -1834,6 +1838,7 @@ pub(crate) fn status() -> Status {
         delivery_adopted: n.delivery_state.adopted,
         anonymity: anonymity::status_str(anonymity::node()).to_owned(),
         private_network: n.private_network.clone(),
+        key_in: n.key_in.map_or("", KeyIn::as_str).to_owned(),
     })
 }
 

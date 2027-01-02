@@ -1,7 +1,7 @@
 {
   "name": "phi_chat_module",
   "display_name": "φ Chat Module",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "marclawclaw's fork of Chat Module (φ marks our forks). Chat module for Logos",
   "author": "Logos Core Team",
   "type": "core",
