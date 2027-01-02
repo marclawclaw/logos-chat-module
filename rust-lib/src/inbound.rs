@@ -37,7 +37,7 @@ use crate::actions::{
     record_message_received, record_message_sent, record_node_started, set_delivery_state,
 };
 use crate::catch_up::{Feed, Live};
-use crate::delivery::{delivery_info, Sent, Subscriber, Subscribes};
+use crate::delivery::{delivery_info, Held, Sent, Subscriber, Subscribes};
 use crate::delivery_module::MessageReceivedEvent;
 use crate::group;
 use crate::module::{now_ms, with_node, with_node_mut, DeliveryStateKind};
@@ -78,13 +78,23 @@ pub(crate) fn spawn_bridge(
     node_started: EventSubscription,
     conn: Option<EventSubscription>,
     subscribe_rx: Receiver<(Subscriber, String)>,
+    held: Held,
     sends: SendEvents,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("rust-chat-bridge".into())
         .spawn(move || {
             let _scope = Scope::Kept.enter();
-            run_bridge(stop, receives, node_started, conn, subscribe_rx, sends)
+            run_bridge(
+                stop,
+                receives,
+                node_started,
+                conn,
+                subscribe_rx,
+                &held,
+                sends,
+            );
+            held.clear();
         })
         .expect("failed to spawn bridge thread")
 }
@@ -118,6 +128,7 @@ fn run_bridge(
     node_started: EventSubscription,
     mut conn: Option<EventSubscription>,
     subscribe_rx: Receiver<(Subscriber, String)>,
+    held: &Held,
     sends: SendEvents,
 ) {
     let ReceiveEvents {
@@ -186,6 +197,8 @@ fn run_bridge(
         });
 
         forward_subscriptions(&subscribe_rx);
+        // After the subscriptions, so that the answers are heard.
+        held.release();
         // After the subscriptions, which a catch-up waits for.
         live.set(
             with_node(|n| n.delivery_state.started),
