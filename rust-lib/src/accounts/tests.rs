@@ -351,6 +351,7 @@ fn carry(node: usize, network: &Network, calls: &Receiver<(Call, Answer)>, ends:
     while let Ok((subscriber, topic)) = ends.subscribe_rx.try_recv() {
         subscriber.send_if_needed(&topic);
     }
+    ends.held.release();
     while let Ok((hash, sent)) = ends.accepted_rx.try_recv() {
         sent.settle(Ok(delivery_info(&hash)));
     }

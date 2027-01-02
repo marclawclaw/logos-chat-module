@@ -2,17 +2,18 @@
 """Checks that this fork and Logos' released chat_module understand each other.
 
   tests/interop/run.py [check...]     all checks, if none is named: direct typed status replies changes identities restart group-ours
-                                      group-run group-made-here group-made-there resend
+                                      group-run group-made-here group-made-there killed unconfirmed resend
 
 Four people run this fork and one runs Logos' release, each in a logosctl daemon of their own, on a network that only
 they are in: one delivery node, and a stand-in for the contact registry. Needs Linux, Nix with flakes, and Python 3.
 A group takes about two minutes for each change, and the checks run side by side, but for the one that takes the
-network down. All of them take about 20 minutes, most of it in group-run.
+network down. All of them take about 20 minutes, most of it in group-run. In killed, everybody in a group ends again and
+again in the middle of things, and in unconfirmed one does right after each message; KILLS=50 makes that 50 times instead of 12.
 
 Groups with the release are known not to work (KNOWN). It fails if a check has another outcome than expected, also if one
 of those starts to work: then take it out of KNOWN and out of the README's table.
 """
-import base64, concurrent.futures, json, os, shutil, socket, subprocess, sys, tempfile, threading, time
+import base64, concurrent.futures, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -95,9 +96,22 @@ class Daemon:
         self.ctl("daemon", "start", "--detach")
         self.ctl("module", "load", self.module)
 
+    def kill(self):
+        """Ends the daemon and its modules with no chance to finish anything, as when the computer loses power."""
+        mine = f"HOME={self.home}".encode()
+        for process in Path("/proc").glob("[0-9]*"):
+            try:
+                if mine in (process / "environ").read_bytes().split(b"\0"):
+                    os.kill(int(process.name), signal.SIGKILL)
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                pass
+
     def ctl(self, *args):
-        done = subprocess.run([self.logosctl, "--json", "--config-dir", f"{self.home}/logos", *args], cwd=self.home, env=self.env,
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90)
+        try:
+            done = subprocess.run([self.logosctl, "--json", "--config-dir", f"{self.home}/logos", *args], cwd=self.home, env=self.env,
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90)
+        except subprocess.TimeoutExpired:
+            raise Failed(f"{self.name}: {args[:4]}: no answer after 90 s")
         if done.returncode:
             raise Failed(f"{self.name}: {args[:4]}: {done.stdout[-400:]} {done.stderr[-400:]}")
         return done.stdout
@@ -395,6 +409,85 @@ def check_restart(ana, ben, lou, noa):
     return f"what was sent meanwhile was there {took:.0f} s after the start, and {', '.join(chats)} go on"
 
 
+def check_killed(ana, ben, lou, noa):
+    people = ana, ben, noa
+    chat = ana.call("create_group_conversation", "killed", "")
+    ana.call("add_group_members", chat, "json:" + json.dumps([ben.address, noa.address]))
+    for who in (ben, noa):
+        until(f"{who.name} is not in the group", 300, lambda: who.knows(chat))
+    time.sleep(5)
+    addresses = {who.name: who.address for who in people}
+    kills, slowest, sent = int(os.environ.get("KILLS", 12)), [0], []
+
+    def live(who, times):
+        for n in range(times):
+            text = f"{who.name} {n}"
+            try:
+                # A change to the group is queued for longer than a message.
+                if who is ana and n % 3 == 0:
+                    who.call("set_group_metadata", chat, f"killed {n}", "")
+                who.call("send_message", chat, text)
+                sent.append((who, text))
+            except Failed as e:
+                # Another change, or a commit that the group waits for.
+                if "under way" not in str(e) and "pending" not in str(e):
+                    raise
+            time.sleep(random.uniform(0, 2))
+            who.kill()
+            started = time.time()
+            who.start()
+            who.online()
+            slowest[0] = max(slowest[0], time.time() - started)
+            if who.address != addresses[who.name] or not who.knows(chat):
+                raise Failed(f"{who.name} lost the account or the group after {n + 1} times")
+
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        share = [(kills + 2 - i) // 3 for i in range(3)]
+        for done in [pool.submit(live, who, times) for who, times in zip(people, share)]:
+            done.result()
+    for who, text in sent:
+        if not who.message(chat, text):
+            raise Failed(f"{who.name} doesn't have their own {text!r} any more")
+    for who in people:
+        who.says(chat, f"{who.name} is still here", *(other for other in people if other is not who), seconds=180)
+    for who in people:
+        texts = who.texts(chat)
+        if twice := {t for t in texts if texts.count(t) > 1}:
+            raise Failed(f"{who.name} got {twice} twice")
+    lacks = [f"{other.name} lacks {text!r}, which is {who.status(chat, text)}" for who, text in sent for other in people
+             if other is not who and text not in other.texts(chat)]
+    if any("delivered" in lack for lack in lacks):
+        raise Failed("; ".join(lacks))
+    return (f"after {kills} times killed while writing, everybody is back within {slowest[0]:.0f} s and the group goes on; "
+            f"of {len(sent)} messages {len({l.split(chr(39))[1] for l in lacks})} didn't reach everybody, and none of those says delivered")
+
+
+def check_unconfirmed(ana, ben, lou, noa):
+    """Ben ends as soon as he has a message, before his app says so."""
+    chats = {"direct": direct(ana, ben), "group": ana.call("create_group_conversation", "unconfirmed", "")}
+    ana.call("add_group_members", chats["group"], "json:" + json.dumps([ben.address]))
+    until("ben is not in the group", 300, lambda: ben.knows(chats["group"]))
+    time.sleep(5)
+    rounds, last = int(os.environ.get("KILLS", 12)) // 2, {}
+    for n in range(rounds):
+        for kind, chat in chats.items():
+            ana.call("send_message", chat, f"{kind} {n}")
+            while f"{kind} {n}" not in ben.texts(chat):
+                time.sleep(0.05)
+            ben.kill()
+            ben.start()
+            ben.online()
+    for kind, chat in chats.items():
+        # He doesn't write. His app alone has to say it.
+        for n in range(rounds):
+            until(f"{kind} {n} is {ana.status(chat, f'{kind} {n}')}, though ben has it", 300,
+                  lambda: ana.status(chat, f"{kind} {n}") == "delivered")
+        texts = ben.texts(chat)
+        if [t for t in texts if t.startswith(kind)] != [f"{kind} {n}" for n in range(rounds)]:
+            raise Failed(f"{kind}: ben has {texts}")
+    return f"{2 * rounds} messages, each got right before its reader was killed, are all delivered"
+
+
 def check_resend(ana, ben, lou, noa, boot):
     chats = [(direct(ana, other), other) for other in (ben, lou)]
     boot.stop()
@@ -446,10 +539,12 @@ CHECKS = {
     "group-run": check_group_run,
     "group-made-here": lambda ana, ben, lou, noa: group(ana, lou, "made here"),
     "group-made-there": lambda ana, ben, lou, noa: group(lou, ben, "made there"),
+    "killed": check_killed,
+    "unconfirmed": check_unconfirmed,
     "resend": check_resend,
 }
-# Takes the network down, so it runs once the others are done.
-LAST = "resend"
+# These disturb the others, by ending people's daemons or taking the network down, so they run once the others are done.
+LAST = {"killed": False, "unconfirmed": False, "resend": True}
 
 
 def main(names):
@@ -490,11 +585,12 @@ def main(names):
         with concurrent.futures.ThreadPoolExecutor() as pool:
             *four, kim = people
             with_whom = lambda name: (four[0], four[1], four[3], kim) if name == "group-run" else four
-            running = {pool.submit(CHECKS[name], *with_whom(name)): name for name in names if name != LAST}
+            running = {pool.submit(CHECKS[name], *with_whom(name)): name for name in names if name not in LAST}
             for done in concurrent.futures.as_completed(running):
                 report(running[done], done.result)
-        if LAST in names:
-            report(LAST, lambda: CHECKS[LAST](*four, boot))
+        for name, with_boot in LAST.items():
+            if name in names:
+                report(name, lambda: CHECKS[name](*four, *[boot] * with_boot))
     finally:
         for daemon in daemons:
             subprocess.run([logosctl, "--config-dir", f"{daemon.home}/logos", "daemon", "stop"], env=daemon.env, capture_output=True)

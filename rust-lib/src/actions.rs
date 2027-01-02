@@ -230,7 +230,8 @@ pub(crate) fn initialize(
         Some(_) => tracing::info!("contact registry: that of the private network"),
         None => tracing::info!("contact registry: {registry_url}"),
     }
-    let (wiring, ends) = Wiring::new(persistence_path, registry_url, Arc::new(DeliveryModuleNode));
+    let node = Arc::new(DeliveryModuleNode::connect());
+    let (wiring, ends) = Wiring::new(persistence_path, registry_url, node);
 
     // Do the fallible *local* setup (store open, client build) before touching
     // delivery_module. The node's lifecycle is irreversible — createNode rejects
@@ -242,19 +243,19 @@ pub(crate) fn initialize(
     accounts::finish_replacing(&wiring.instance_dir)?;
     let home = Home::Primary(wiring.instance_dir.clone());
     let chat_db = home.open_chat_db()?;
-    let primary = accounts::start(&wiring, home, chat_db)?;
-
+    // Before the client is built: its worker publishes at once, and what it
+    // publishes waits while the node is starting.
+    with_node_mut(|n| n.delivery_state = DeliveryState::initialising());
     let stop = Arc::new(AtomicBool::new(false));
-    let inbound_thread = match start_bridge(&wiring, ends, stop.clone()) {
-        Ok(handle) => handle,
-        Err(e) => {
-            accounts::abandon(&primary);
-            return Err(e);
-        }
-    };
+    let started = accounts::start(&wiring, home, chat_db).and_then(|primary| {
+        let bridge = start_bridge(&wiring, ends, stop.clone())
+            .inspect_err(|_| accounts::abandon(&primary))?;
+        Ok((primary, bridge))
+    });
+    let (primary, inbound_thread) =
+        started.inspect_err(|_| with_node_mut(|n| n.delivery_state = DeliveryState::stopped()))?;
     let (name_reads, names_thread) = crate::names::spawn(HttpAuthClient::new(&wiring.registry_url));
     with_node_mut(|n| {
-        n.delivery_state = DeliveryState::initialising();
         n.private_network = network.id().to_owned();
         n.names = Names::new(name_reads);
     });
@@ -481,6 +482,7 @@ fn start_bridge(
         started_sub,
         conn_sub,
         ends.subscribe_rx,
+        ends.held,
         sends,
     ))
 }

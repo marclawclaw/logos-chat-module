@@ -24,7 +24,7 @@ use rusqlite::Connection;
 use crate::actions::{self, CoreError, InitError, IDENTITY_DB};
 use crate::backup;
 use crate::catch_up::{CatchUp, Feed, Live};
-use crate::delivery::{Node, SdkDelivery, SdkPublisher, Sent, Subscriber, Subscribes};
+use crate::delivery::{Held, Node, SdkDelivery, SdkPublisher, Sent, Subscriber, Subscribes};
 use crate::delivery_module::MessageReceivedEvent;
 use crate::devices::{self, Devices};
 use crate::inbound::{self, Consumer};
@@ -338,6 +338,8 @@ pub(crate) struct Wiring {
     subscribe_tx: Sender<(Subscriber, String)>,
     accepted_tx: Sender<(String, Sent)>,
     fetched_tx: Sender<MessageReceivedEvent>,
+    /// What the accounts publish before the node has started.
+    held: Held,
     /// Whether the node hears, which the bridge says.
     pub live: Live,
 }
@@ -347,6 +349,7 @@ pub(crate) struct BridgeEnds {
     pub subscribe_rx: Receiver<(Subscriber, String)>,
     pub accepted_rx: Receiver<(String, Sent)>,
     pub fetched_rx: Receiver<MessageReceivedEvent>,
+    pub held: Held,
 }
 
 impl Wiring {
@@ -355,7 +358,8 @@ impl Wiring {
     /// it has. The accepted channel carries the message hash of each send
     /// delivery_module accepted, which the bridge matches against the outcomes it
     /// reports. The fetched channel carries what a fetch found in Store to the
-    /// bridge, which routes it like a live message.
+    /// bridge, which routes it like a live message. What is held goes out through
+    /// the bridge too.
     pub(crate) fn new(
         instance_dir: PathBuf,
         registry_url: String,
@@ -364,6 +368,7 @@ impl Wiring {
         let (subscribe_tx, subscribe_rx) = crossbeam_channel::unbounded();
         let (accepted_tx, accepted_rx) = crossbeam_channel::unbounded();
         let (fetched_tx, fetched_rx) = crossbeam_channel::unbounded();
+        let held = Held::default();
         (
             Self {
                 instance_dir,
@@ -374,12 +379,14 @@ impl Wiring {
                 subscribe_tx,
                 accepted_tx,
                 fetched_tx,
+                held: held.clone(),
                 live: Live::default(),
             },
             BridgeEnds {
                 subscribe_rx,
                 accepted_rx,
                 fetched_rx,
+                held,
             },
         )
     }
@@ -407,6 +414,7 @@ impl Wiring {
             accepted_tx: self.accepted_tx.clone(),
             reports: Reports::new(reports_tx, scope),
             fetched_tx: self.fetched_tx.clone(),
+            held: self.held.clone(),
             sends: Arc::<AtomicU64>::default(),
             dropped: Arc::default(),
         };

@@ -25,8 +25,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::anonymity;
-use crate::delivery_module::MessageReceivedEvent;
+use crate::delivery_module::{DeliveryModuleClient, MessageReceivedEvent};
 use crate::mix_parts;
+use crate::module::{with_node, DeliveryStateKind};
 use crate::privacy::Scope;
 use crate::reports::{inviting, Outcome, Reports};
 use crate::routes::{Inbox, Routes};
@@ -88,42 +89,45 @@ pub(crate) trait Node: std::fmt::Debug + Send + Sync {
     fn store_query(&self, query: &str, store_node: &str, answer: Answer);
 }
 
-/// delivery_module's node.
-#[derive(Debug)]
-pub(crate) struct DeliveryModuleNode;
+/// delivery_module's node. It keeps its client of delivery_module, as making one
+/// waits for the main thread to come back to its event loop. A chat client's
+/// worker publishes while it holds its core, which `init` waits for on the main
+/// thread, so a worker that had to make one would never get it.
+pub(crate) struct DeliveryModuleNode(DeliveryModuleClient);
+
+impl DeliveryModuleNode {
+    /// Called on the main thread, before any worker that publishes runs.
+    pub(crate) fn connect() -> Self {
+        Self(DeliveryModuleClient::new())
+    }
+}
+
+impl std::fmt::Debug for DeliveryModuleNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeliveryModuleNode")
+    }
+}
 
 impl Node for DeliveryModuleNode {
     fn send(&self, topic: &str, payload: &[u8], answer: Answer) {
-        crate::modules()
-            .delivery_module
-            .send_async(topic, payload, answer);
+        self.0.send_async(topic, payload, answer);
     }
 
     fn subscribe(&self, topic: &str, answer: Answer) {
-        crate::modules()
-            .delivery_module
-            .subscribe_async(topic, answer);
+        self.0.subscribe_async(topic, answer);
     }
 
     fn unsubscribe(&self, topic: &str, answer: Answer) {
-        crate::modules()
-            .delivery_module
-            .unsubscribe_async(topic, answer);
+        self.0.unsubscribe_async(topic, answer);
     }
 
     fn info(&self, id: &str, answer: Answer) {
-        crate::modules()
-            .delivery_module
-            .get_node_info_async(id, answer);
+        self.0.get_node_info_async(id, answer);
     }
 
     fn store_query(&self, query: &str, store_node: &str, answer: Answer) {
-        crate::modules().delivery_module.store_query_async(
-            query,
-            store_node,
-            FETCH_TIMEOUT_MS,
-            answer,
-        );
+        self.0
+            .store_query_async(query, store_node, FETCH_TIMEOUT_MS, answer);
     }
 }
 
@@ -140,6 +144,67 @@ pub(crate) fn delivery_info(message_hash: &str) -> Option<DeliveryInfo> {
     bytes.map(|bytes| DeliveryInfo {
         delivery_msg_id: DeliveryMsgId::from(bytes),
     })
+}
+
+/// What the accounts publish before the node has started, which delivery_module
+/// would refuse. A client sends what it still has to as soon as it is built, and
+/// libchat doesn't send everything twice. The bridge lets it out, in order.
+///
+/// Empty again once the node has started, or could not.
+#[derive(Clone, Default)]
+pub(crate) struct Held(Arc<Mutex<Sends>>);
+
+type Sends = VecDeque<Box<dyn FnOnce() + Send>>;
+
+impl Held {
+    /// Calls `send`, at once unless the node is still starting.
+    fn when_started(&self, send: impl FnOnce() + Send + 'static) {
+        self.send_or_hold(is_starting, send);
+    }
+
+    /// Lets out what was held, unless the node is still starting.
+    pub(crate) fn release(&self) {
+        self.release_unless(is_starting);
+    }
+
+    fn send_or_hold(&self, starting: impl Fn() -> bool, send: impl FnOnce() + Send + 'static) {
+        let mut held = self.lock();
+        if held.is_empty() && !starting() {
+            drop(held);
+            send();
+        } else {
+            held.push_back(Box::new(send));
+        }
+    }
+
+    fn release_unless(&self, starting: impl Fn() -> bool) {
+        while !starting() {
+            let Some(send) = self.lock().pop_front() else {
+                return;
+            };
+            send();
+        }
+    }
+
+    /// Drops what was held, when nothing will let it out any more.
+    pub(crate) fn clear(&self) {
+        let held = std::mem::take(&mut *self.lock());
+        drop(held);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Sends> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Held").field(&self.lock().len()).finish()
+    }
+}
+
+fn is_starting() -> bool {
+    with_node(|n| n.delivery_state.state == DeliveryStateKind::Initialising)
 }
 
 /// Carries each direction of the client's delivery boundary: the outbound
@@ -233,6 +298,8 @@ pub(crate) struct SdkPublisher {
     pub(crate) reports: Reports,
     /// Where the messages a fetch finds go, for the bridge to forward.
     pub(crate) fetched_tx: Sender<MessageReceivedEvent>,
+    /// What waits for the node to start.
+    pub(crate) held: Held,
     /// Numbers the receipts `publish` returns.
     pub(crate) sends: Arc<AtomicU64>,
     /// The addresses the core unsubscribed since [`Self::take_dropped`].
@@ -369,11 +436,14 @@ impl SdkPublisher {
             [] => vec![receipt.clone()],
             parts => parts.to_vec(),
         };
-        let publisher = self.clone();
-        self.reports.in_turn(receipt.clone(), parts, move || {
-            for (message, receipt) in messages.into_iter().zip(receipts) {
-                publisher.send(&topic, message, receipt);
-            }
+        let (publisher, receipt) = (self.clone(), receipt.clone());
+        self.held.when_started(move || {
+            let reports = publisher.reports.clone();
+            reports.in_turn(receipt, parts, move || {
+                for (message, receipt) in messages.into_iter().zip(receipts) {
+                    publisher.send(&topic, message, receipt);
+                }
+            });
         });
         Ok(())
     }
@@ -517,7 +587,7 @@ impl DeliveryService for SdkPublisher {
 
     fn subscribe(&mut self, delivery_address: &str) -> Result<(), String> {
         let topic = content_topic_for(delivery_address);
-        let started = crate::module::with_node(|n| n.delivery_state.started);
+        let started = with_node(|n| n.delivery_state.started);
         self.subscriber.routes.join(&topic, &self.inbox, || {
             // delivery_module refuses a subscribe until its node has started, and the
             // core subscribes its inbound addresses at construction, before the node
@@ -736,6 +806,30 @@ mod tests {
             let _ = done_tx.send(());
         });
         done_rx.recv_timeout(within).is_ok()
+    }
+
+    #[test]
+    fn what_is_published_while_the_node_starts_goes_out_in_order_once_it_has() {
+        let (held, sent) = (Held::default(), Arc::new(Mutex::new(Vec::new())));
+        let publish = |n: u8, starting: bool| {
+            let sent = sent.clone();
+            held.send_or_hold(move || starting, move || sent.lock().unwrap().push(n));
+        };
+        let sent_by_now = || sent.lock().unwrap().clone();
+
+        publish(1, true);
+        held.release_unless(|| true);
+        // The node has started, but nobody let out the first one yet.
+        publish(2, false);
+        assert!(sent_by_now().is_empty());
+        held.release_unless(|| false);
+        publish(3, false);
+        assert_eq!(sent_by_now(), [1, 2, 3]);
+
+        publish(4, true);
+        held.clear();
+        held.release_unless(|| false);
+        assert_eq!(sent_by_now(), [1, 2, 3]);
     }
 
     #[test]
