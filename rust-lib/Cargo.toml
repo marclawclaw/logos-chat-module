@@ -29,23 +29,23 @@ panic = "abort"
 # our fork's: the original keeps no conversation across restarts, and doesn't say
 # what became of a message.
 # `debug-data` gives get_debug_data what a conversation reports about itself.
-logos-generic-chat = { git = "https://github.com/marclawclaw/logos-chat.git", package = "logos-generic-chat", rev = "365014b30730f38afb234918ee666bd273d0da78", features = ["debug-data"] }
+logos-generic-chat = { git = "https://github.com/marclawclaw/logos-chat.git", package = "logos-generic-chat", rev = "ffd7a7ea2bb50ea6a1637083af6a1db642b2821d", features = ["debug-data"] }
 # libchat's own errors, which the client passes on.
-libchat        = { git = "https://github.com/marclawclaw/logos-chat.git", package = "libchat", rev = "365014b30730f38afb234918ee666bd273d0da78" }
+libchat        = { git = "https://github.com/marclawclaw/logos-chat.git", package = "libchat", rev = "ffd7a7ea2bb50ea6a1637083af6a1db642b2821d" }
 # The account (package `account`, under the name libchat's own crates give it):
 # the one this module keeps, whose log endorses its installation.
-logos-account  = { git = "https://github.com/marclawclaw/logos-chat.git", package = "account", rev = "365014b30730f38afb234918ee666bd273d0da78" }
+logos-account  = { git = "https://github.com/marclawclaw/logos-chat.git", package = "account", rev = "ffd7a7ea2bb50ea6a1637083af6a1db642b2821d" }
 # The account's signing key, kept in `chat.db` as its seed, and the log's
 # entries, whose indices a revoke names. `account` exports neither type.
-account-log    = { git = "https://github.com/marclawclaw/logos-chat.git", package = "account-log", rev = "365014b30730f38afb234918ee666bd273d0da78" }
+account-log    = { git = "https://github.com/marclawclaw/logos-chat.git", package = "account-log", rev = "ffd7a7ea2bb50ea6a1637083af6a1db642b2821d" }
 # `HttpAuthClient`, which publishes the account's log and checks other
 # participants against theirs, on the registry's server.
-components     = { git = "https://github.com/marclawclaw/logos-chat.git", package = "components", rev = "365014b30730f38afb234918ee666bd273d0da78" }
+components     = { git = "https://github.com/marclawclaw/logos-chat.git", package = "components", rev = "ffd7a7ea2bb50ea6a1637083af6a1db642b2821d" }
 # The chat history, in `chat.db`.
-message-store  = { git = "https://github.com/marclawclaw/logos-chat.git", package = "message-store", rev = "365014b30730f38afb234918ee666bd273d0da78" }
+message-store  = { git = "https://github.com/marclawclaw/logos-chat.git", package = "message-store", rev = "ffd7a7ea2bb50ea6a1637083af6a1db642b2821d" }
 # The envelope of messages that aren't plain text. The original can't encode any
 # content type, and drops the body of one it doesn't know.
-message-types  = { git = "https://github.com/marclawclaw/logos-chat.git", package = "message-types", rev = "365014b30730f38afb234918ee666bd273d0da78" }
+message-types  = { git = "https://github.com/marclawclaw/logos-chat.git", package = "message-types", rev = "ffd7a7ea2bb50ea6a1637083af6a1db642b2821d" }
 # The connection `message-store` borrows. SQLCipher, so `chat.db` is keyed:
 # without the feature `PRAGMA key` is ignored and the file is written in plain
 # text, so enable it on our own dep rather than rely on libchat's.
@@ -93,6 +93,6 @@ xeddsa         = "=1.0.2"
 # A directory the run-log tests can rotate and prune in.
 tempfile = "3"
 # Accounts kept in memory, for the tests of the names read from their logs.
-logos-account = { git = "https://github.com/marclawclaw/logos-chat.git", package = "account", rev = "365014b30730f38afb234918ee666bd273d0da78", features = ["test-support"] }
+logos-account = { git = "https://github.com/marclawclaw/logos-chat.git", package = "account", rev = "ffd7a7ea2bb50ea6a1637083af6a1db642b2821d", features = ["test-support"] }
 # Groups settle a change in seconds instead of minutes.
-libchat       = { git = "https://github.com/marclawclaw/logos-chat.git", package = "libchat", rev = "365014b30730f38afb234918ee666bd273d0da78", features = ["test-fast-commits"] }
+libchat       = { git = "https://github.com/marclawclaw/logos-chat.git", package = "libchat", rev = "ffd7a7ea2bb50ea6a1637083af6a1db642b2821d", features = ["test-fast-commits"] }
