@@ -34,6 +34,7 @@ use logos_generic_chat::{ChatClient, ContactRegistry, SqliteStore};
 use crate::accounts::Wiring;
 use crate::delivery::{SdkDelivery, SdkPublisher};
 use crate::names::Names;
+use crate::store_key::KeyIn;
 
 /// The chat client as this module configures it: an installation of one
 /// account, the delivery_module-backed [`SdkDelivery`] transport, the devnet
@@ -195,6 +196,8 @@ pub(crate) struct NodeState {
     pub delivery_state: DeliveryState,
     /// The id of the private network the accounts are on, empty for none.
     pub private_network: String,
+    /// Where the key of the databases is, `None` before `init`.
+    pub key_in: Option<KeyIn>,
     /// Names are public and read by address, so one cache serves every account.
     pub names: Names,
 }
@@ -204,6 +207,7 @@ impl Default for NodeState {
         Self {
             delivery_state: DeliveryState::stopped(),
             private_network: String::new(),
+            key_in: None,
             names: Names::default(),
         }
     }

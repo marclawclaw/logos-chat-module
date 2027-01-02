@@ -35,8 +35,9 @@
 //! marshals onto the Qt thread and republishes as IPC events.
 //!
 //! Security. `chat.db`, which `init` opens for the chat list and its messages,
-//! is keyed from the host-assigned instance persistence path: obfuscated, not
-//! protected. Only a backup (see [`backup`]) is under a passphrase of the user's.
+//! is under a random key in the system keyring, or in a file beside it where there
+//! is none (see [`store_key`]). A backup (see [`backup`]) is under a passphrase of
+//! the user's.
 
 mod accounts;
 mod actions;
@@ -62,6 +63,7 @@ mod reports;
 mod revision;
 mod routes;
 mod status;
+mod store_key;
 mod timer;
 
 use std::path::Path;
@@ -253,7 +255,10 @@ impl ChatModule for ChatModuleImpl {
         path: String,
         passphrase: String,
     ) -> Result<Value, String> {
+        // The module goes on while a long history is copied.
+        let key = with_wiring(|wiring| Ok(wiring.key.clone()))?;
         done(accounts::save_backup(
+            &key,
             &account,
             Path::new(&path),
             &passphrase,

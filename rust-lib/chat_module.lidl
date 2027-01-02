@@ -221,6 +221,12 @@ module phi_chat_module {
     ; The id of the private network this module was initialised with, empty on one
     ; of Logos' networks (see PrivateNetwork).
     private_network: tstr
+    ; Where the key is that encrypts the accounts and messages on this computer:
+    ; "keyring" for the system keyring, or "file" for a file beside them, where
+    ; whoever can read one can read the other. That is so while no keyring can be
+    ; reached; the key moves to one at the first init that finds it. Empty before
+    ; init.
+    key_in: tstr
   }
   type GroupMember {
     ; The member's account address.
@@ -409,8 +415,12 @@ module phi_chat_module {
   ;
   ; The first init makes this module's account and keeps its key in the
   ; instance directory, and every later init runs as it, so the address and
-  ; the display name outlive a restart. The key is stored obfuscated, not
-  ; encrypted: whoever can read the instance directory can run as the account.
+  ; the display name outlive a restart. It is stored encrypted,
+  ; under a random key in the system keyring (GNOME Keyring or KWallet). Where no
+  ; keyring can be reached, that key lies in a file there, and whoever can read
+  ; the instance directory can run as the account: Status.key_in says which it is.
+  ; Once the key is in a keyring, init fails while that doesn't give it. A profile
+  ; from before 0.7.0 is encrypted anew at the first init.
   ;
   ; Conversations go on where they were. What was sent to them meanwhile is
   ; fetched from the network's Store nodes once the delivery node has started, and
@@ -422,7 +432,7 @@ module phi_chat_module {
   ; killed is lost.
   ;
   ; The chat core's keys are kept in the instance directory as the account's is,
-  ; obfuscated and not encrypted. Two processes must not run from copies of one
+  ; under the same key. Two processes must not run from copies of one
   ; instance directory: each would undo what the other's conversations rely on. To
   ; run an account in two places, use save_backup and restore_backup.
   ;

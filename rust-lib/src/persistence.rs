@@ -19,9 +19,8 @@
 //!
 //! ## Privacy
 //!
-//! The key is derived from the instance persistence path, so the file is
-//! obfuscated, not protected. That includes the account key it keeps: whoever
-//! can read the instance directory can run as the account.
+//! The file holds the account key. It is encrypted under the key in
+//! [`crate::store_key`], which says where that is.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
